@@ -1,15 +1,14 @@
 # ui/login_window.py
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QMessageBox,
+    QPushButton,
 )
 
 import settings
 import local_db
-from api_client import ApiClient, ApiError
-from sync import sync_all
-import settings
-from ui.styles import MAIN_QSS, DARK_QSS
+from api_client import ApiClient
+from ui.styles import current_qss
+from ui.workers import SyncWorker
 
 
 class LoginWindow(QDialog):
@@ -19,14 +18,15 @@ class LoginWindow(QDialog):
         self.user_data = None
         self.offline_mode = False
         self.config = settings.load_config()
+        self._sync_worker = None
+        self._sync_client = None
         local_db.init_db()
         self._build_ui()
 
     def _build_ui(self):
         self.setWindowTitle('FoodSafe — Подключение')
         self.setMinimumWidth(520)
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -87,7 +87,7 @@ class LoginWindow(QDialog):
         if has_local:
             last = local_db.last_sync() or 'никогда'
             info = QLabel(f'Локальные данные от: {last}')
-            info.setStyleSheet('color: #6c757d; font-size: 11px;')
+            info.setProperty('class', 'hint')
             layout.addWidget(info)
 
         self.key_input.returnPressed.connect(self._connect)
@@ -101,44 +101,56 @@ class LoginWindow(QDialog):
         self.offline_mode = True
         self.accept()
 
+    def _set_status(self, text):
+        self.status.setStyleSheet('color: #0d6efd; font-size: 12px;')
+        self.status.setText(text)
+
+    def _set_error(self, text):
+        self.status.setStyleSheet('color: #dc3545; font-size: 12px;')
+        self.status.setText(text)
+
     def _connect(self):
         url = self.url_input.text().strip()
         key = self.key_input.text().strip()
         if not url or not key:
-            self.status.setStyleSheet('color: #dc3545; font-size: 12px;')
-            self.status.setText('Заполните оба поля')
+            self._set_error('Заполните оба поля')
+            return
+
+        if self._sync_worker is not None and self._sync_worker.isRunning():
             return
 
         self.connect_btn.setEnabled(False)
-        self.status.setStyleSheet('color: #0d6efd; font-size: 12px;')
+        self._set_status('Подключение…')
 
-        try:
-            client = ApiClient(url, key)
-            client.me()  # проверка ключа
-        except ApiError as e:
-            self.status.setStyleSheet('color: #dc3545; font-size: 12px;')
-            self.status.setText(str(e))
-            self.connect_btn.setEnabled(True)
-            return
+        client = ApiClient(url, key)
+        self._sync_client = client
+        self._pending_url = url
+        self._pending_key = key
 
-        # Сохраняем конфиг
-        self.config['api_url'] = url
-        self.config['api_key'] = key
+        worker = SyncWorker(client, parent=self)
+        self._sync_worker = worker
+        worker.progress.connect(self._set_status)
+        worker.finished_ok.connect(self._on_sync_ok)
+        worker.failed.connect(self._on_sync_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_sync_ok(self, errors):
+        self._sync_worker = None
+        self.config['api_url'] = self._pending_url
+        self.config['api_key'] = self._pending_key
         settings.save_config(self.config)
-
-        # Синхронизация
-        try:
-            sync_all(client, status_cb=self._set_status)
-        except ApiError as e:
-            self.status.setStyleSheet('color: #dc3545; font-size: 12px;')
-            self.status.setText(f'Ошибка синхронизации: {e}')
-            self.connect_btn.setEnabled(True)
-            return
-
-        self.api = client
+        self.api = self._sync_client
         self.accept()
 
-    def _set_status(self, text):
-        self.status.setStyleSheet('color: #0d6efd; font-size: 12px;')
-        self.status.setText(text)
-        self.repaint()
+    def _on_sync_failed(self, msg):
+        self._sync_worker = None
+        self._set_error(f'Ошибка синхронизации: {msg}')
+        self.connect_btn.setEnabled(True)
+
+    def reject(self):
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            self._sync_worker.cancel()
+            self._sync_worker.wait(2000)
+            self._sync_worker = None
+        super().reject()

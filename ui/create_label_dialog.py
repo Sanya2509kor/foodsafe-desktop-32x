@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QDateTime
 
 import settings
-from ui.styles import MAIN_QSS, DARK_QSS
+from ui.styles import current_qss
 
 
 class CreateLabelDialog(QDialog):
@@ -25,8 +25,7 @@ class CreateLabelDialog(QDialog):
         self.current_employee_id = current_employee_id
 
         self.setWindowTitle(f'Новая маркировка — {establishment["name"]}')
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
         self.setMinimumWidth(480)
 
         self._build_ui()

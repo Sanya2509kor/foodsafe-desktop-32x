@@ -32,3 +32,33 @@ class PollRunnable(QRunnable):
             self.signals.error.emit(str(e))
         except Exception as e:
             self.signals.error.emit(f'Unexpected: {e}')
+
+
+class CompleteSignals(QObject):
+    """Сигнал о результате отчёта print_complete."""
+    done = pyqtSignal(int, bool)    # job_id, успех
+
+
+class CompleteRunnable(QRunnable):
+    """
+    Фоновая отправка статуса задания печати на сервер.
+    Ретраи внутри ApiClient, GUI при этом не блокируется.
+    """
+    def __init__(self, api: ApiClient, job_id: int, status: str, error: str = ''):
+        super().__init__()
+        self.api = api
+        self.job_id = job_id
+        self.status = status
+        self.error = error
+        self.signals = CompleteSignals()
+        self.setAutoDelete(True)
+
+    @pyqtSlot()
+    def run(self):
+        ok = False
+        try:
+            self.api.print_complete(self.job_id, self.status, self.error)
+            ok = True
+        except Exception:
+            ok = False
+        self.signals.done.emit(self.job_id, ok)

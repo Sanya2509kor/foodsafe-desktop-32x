@@ -2,11 +2,9 @@
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout,
 )
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import Qt, QTimer
 
-import settings
-from ui.styles import build_qss
+from ui.styles import current_qss
 
 
 class BlockedDialog(QDialog):
@@ -15,14 +13,14 @@ class BlockedDialog(QDialog):
     Закрыть можно, но приложение останется недоступным.
     """
 
-    def __init__(self, parent, establishment, reason='expired'):
+    def __init__(self, parent, establishment, reason='expired', on_retry=None):
         super().__init__(parent)
         self.est = establishment
         self.reason = reason
+        self._on_retry = on_retry
 
         self.setWindowTitle('Подписка истекла')
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(build_qss(theme, 1.2))  # крупный шрифт
+        self.setStyleSheet(current_qss())
         self.setMinimumWidth(520)
         self.setModal(True)
 
@@ -33,20 +31,20 @@ class BlockedDialog(QDialog):
         # --- Иконка-замок ---
         icon = QLabel('🔒')
         icon.setAlignment(Qt.AlignCenter)
-        icon.setStyleSheet('font-size: 64px;')
+        icon.setProperty('class', 'blocked-icon')
         layout.addWidget(icon)
 
         # --- Заголовок ---
         title = QLabel('Доступ к заведению приостановлен')
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet('font-size: 22px; font-weight: 800; color: #dc3545;')
+        title.setProperty('class', 'blocked-title')
         title.setWordWrap(True)
         layout.addWidget(title)
 
         # --- Название заведения ---
         name = QLabel(f'Заведение: «{establishment["name"]}»')
         name.setAlignment(Qt.AlignCenter)
-        name.setStyleSheet('font-size: 16px; color: #495057;')
+        name.setProperty('class', 'blocked-text')
         name.setWordWrap(True)
         layout.addWidget(name)
 
@@ -65,7 +63,7 @@ class BlockedDialog(QDialog):
 
         msg = QLabel(text)
         msg.setAlignment(Qt.AlignCenter)
-        msg.setStyleSheet('font-size: 14px; color: #6c757d;')
+        msg.setProperty('class', 'blocked-text')
         msg.setWordWrap(True)
         layout.addWidget(msg)
 
@@ -76,7 +74,7 @@ class BlockedDialog(QDialog):
         sync_btn = QPushButton('🔄 Проверить ещё раз')
         sync_btn.setProperty('class', 'secondary')
         sync_btn.setMinimumHeight(44)
-        sync_btn.clicked.connect(self.reject)
+        sync_btn.clicked.connect(self._retry)
 
         btns.addWidget(sync_btn)
 
@@ -88,3 +86,8 @@ class BlockedDialog(QDialog):
 
         btns.addStretch()
         layout.addLayout(btns)
+
+    def _retry(self):
+        self.reject()
+        if self._on_retry:
+            QTimer.singleShot(0, self._on_retry)

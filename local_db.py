@@ -6,17 +6,22 @@ from paths import db_file
 
 @contextmanager
 def conn():
-    c = sqlite3.connect(db_file())
+    c = sqlite3.connect(db_file(), timeout=5)
     c.row_factory = sqlite3.Row
     try:
         yield c
         c.commit()
+    except Exception:
+        c.rollback()
+        raise
     finally:
         c.close()
 
 
 def init_db():
     with conn() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
@@ -129,7 +134,23 @@ def last_sync():
 # ---------- establishments ----------
 
 def save_establishments(items):
+    ids = [e['id'] for e in items]
     with conn() as c:
+        if ids:
+            placeholders = ','.join('?' * len(ids))
+            old_rows = c.execute(
+                f"SELECT id FROM establishments WHERE id NOT IN ({placeholders})",
+                ids
+            ).fetchall()
+        else:
+            old_rows = c.execute("SELECT id FROM establishments").fetchall()
+
+        # Чистим данные заведений, которые больше не привязаны к этому ключу
+        for row in old_rows:
+            est_id = row['id']
+            for table in ('categories', 'labels', 'employees', 'cart_items'):
+                c.execute(f"DELETE FROM {table} WHERE establishment_id = ?", (est_id,))
+
         c.execute("DELETE FROM establishments")
         c.executemany(
             "INSERT INTO establishments("
@@ -299,6 +320,11 @@ def log_print(label_id, label_name, printer_name):
             "INSERT INTO print_log(label_id, label_name, printed_at, printer_name) "
             "VALUES(?, ?, ?, ?)",
             (label_id, label_name, datetime.now().isoformat(timespec='seconds'), printer_name)
+        )
+        # Держим только последние 2000 записей, чтобы БД не росла бесконечно
+        c.execute(
+            "DELETE FROM print_log WHERE id <= "
+            "(SELECT MAX(id) FROM print_log) - 2000"
         )
 
 

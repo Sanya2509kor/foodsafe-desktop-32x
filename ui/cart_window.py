@@ -5,9 +5,8 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt
 
-import settings
 import local_db
-from ui.styles import MAIN_QSS, DARK_QSS
+from ui.styles import current_qss
 
 
 class CartWindow(QDialog):
@@ -20,8 +19,7 @@ class CartWindow(QDialog):
         self.print_batch_callback = print_batch_callback
         self.sync_callback = sync_callback
 
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
         self.setWindowTitle(f"Корзина — {establishment['name']}")
         self.resize(720, 620)
 
@@ -50,12 +48,12 @@ class CartWindow(QDialog):
 
         # Кнопки
         btn_row = QHBoxLayout()
-        
+
         # Синхронизация корзины с сервером
-        sync_btn = QPushButton('🔄 Синхронизировать с сервером')
-        sync_btn.setProperty('class', 'secondary')
-        sync_btn.clicked.connect(self._sync_from_server)
-        btn_row.addWidget(sync_btn)
+        self.sync_btn = QPushButton('🔄 Синхронизировать с сервером')
+        self.sync_btn.setProperty('class', 'secondary')
+        self.sync_btn.clicked.connect(self._sync_from_server)
+        btn_row.addWidget(self.sync_btn)
 
         clear_btn = QPushButton('🗑 Очистить')
         clear_btn.setProperty('class', 'danger')
@@ -95,22 +93,27 @@ class CartWindow(QDialog):
         )
         self.print_all_btn.setEnabled(total > 0)
 
-        # Очищаем
-        while self.inner_layout.count():
-            child = self.inner_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+        self.inner.setUpdatesEnabled(False)
+        try:
+            while self.inner_layout.count():
+                child = self.inner_layout.takeAt(0)
+                w = child.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
 
-        if not items:
-            empty = QLabel('Корзина пуста')
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet('color: #6c757d; padding: 40px;')
-            self.inner_layout.addWidget(empty)
-        else:
-            for item in items:
-                self.inner_layout.addWidget(self._build_item(item))
+            if not items:
+                empty = QLabel('Корзина пуста')
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setProperty('class', 'empty')
+                self.inner_layout.addWidget(empty)
+            else:
+                for item in items:
+                    self.inner_layout.addWidget(self._build_item(item))
 
-        self.inner_layout.addStretch()
+            self.inner_layout.addStretch()
+        finally:
+            self.inner.setUpdatesEnabled(True)
 
     def _build_item(self, item):
         f = QFrame()
@@ -121,7 +124,7 @@ class CartWindow(QDialog):
 
         left = QVBoxLayout()
         name = QLabel(item['name'])
-        name.setStyleSheet('font-weight: 600; font-size: 15px;')
+        name.setProperty('class', 'item-title')
         left.addWidget(name)
 
         meta = QLabel(
@@ -138,7 +141,7 @@ class CartWindow(QDialog):
         qty.setValue(item['quantity'])
         qty.setMinimumWidth(70)
         qty.valueChanged.connect(
-            lambda val, iid=item['id']: self._on_quantity_changed(iid, val)
+            lambda val, it=item: self._on_quantity_changed(it, val)
         )
         lay.addWidget(qty)
 
@@ -160,13 +163,22 @@ class CartWindow(QDialog):
 
     # ---------- Действия ----------
 
-    def _on_quantity_changed(self, item_id, value):
-        local_db.cart_update_quantity(item_id, value)
-        # обновим заголовок без полной перерисовки
-        items = local_db.get_cart(self.establishment['id'])
+    def _refresh_totals(self):
+        items = self.cart_data.get('items', [])
         total = sum(i['quantity'] for i in items)
+        self.cart_data['total_count'] = total
+        self.cart_data['unique_count'] = len(items)
         self.subtitle.setText(f"Всего: {total} шт. ({len(items)} видов)")
         self.print_all_btn.setEnabled(total > 0)
+
+    def _on_quantity_changed(self, item, value):
+        local_db.cart_update_quantity(item['id'], value)
+        if value <= 0:
+            # Позиция удалена из БД — перерисовываем список
+            self._reload()
+            return
+        item['quantity'] = value
+        self._refresh_totals()
 
     def _remove_item(self, item_id):
         local_db.cart_remove(item_id)
@@ -185,10 +197,12 @@ class CartWindow(QDialog):
             self._reload()
 
     def _print_one(self, item):
+        quantity = int(item.get('quantity') or 0)
+        if quantity <= 0:
+            return
         label = self._cart_item_to_label(item)
-        # печатаем столько раз, сколько quantity
-        for _ in range(item['quantity']):
-            self.print_callback(label)
+        # Печатаем пачкой (с паузой между этикетками и одним окном ошибки)
+        self.print_batch_callback([label] * quantity)
 
     def _print_all(self):
         items = self.cart_data.get('items', [])
@@ -198,10 +212,14 @@ class CartWindow(QDialog):
 
         labels = []
         for item in items:
-            for _ in range(item['quantity']):
-                labels.append(self._cart_item_to_label(item))
+            quantity = int(item.get('quantity') or 0)
+            if quantity <= 0:
+                continue
+            label = self._cart_item_to_label(item)
+            labels.extend([label] * quantity)
 
-        self.print_batch_callback(labels)
+        if labels:
+            self.print_batch_callback(labels)
 
     def _cart_item_to_label(self, item):
         return {
@@ -213,7 +231,7 @@ class CartWindow(QDialog):
             'duration_unit': item.get('duration_unit') or 'hours',
             'marked_by': item.get('marked_by', ''),
         }
-        
+
     def _sync_from_server(self):
         """Перезаписывает локальную корзину серверной."""
         reply = QMessageBox.question(
@@ -230,8 +248,12 @@ class CartWindow(QDialog):
                                 'Синхронизация недоступна')
             return
 
-        # Колбэк делает свою работу (в т.ч. показывает ошибки при необходимости)
-        self.sync_callback()
+        self.sync_btn.setEnabled(False)
+        self.sync_btn.setText('⏳ Синхронизация…')
+        self.sync_callback(self._on_sync_done)
 
-        # Перечитываем корзину из БД — она уже обновлена
-        self._reload()
+    def _on_sync_done(self, ok, count=0):
+        self.sync_btn.setEnabled(True)
+        self.sync_btn.setText('🔄 Синхронизировать с сервером')
+        if ok:
+            self._reload()

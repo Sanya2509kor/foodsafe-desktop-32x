@@ -1,22 +1,25 @@
 # ui/settings_dialog.py
+import copy
+
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
-    QLabel, QSpinBox, QComboBox, QPushButton, QMessageBox, QCheckBox
+    QLabel, QSpinBox, QComboBox, QPushButton, QCheckBox
 )
-from PyQt5.QtCore import Qt
 
 import settings
 from printer import list_printers, get_default_printer
-from ui.styles import MAIN_QSS, DARK_QSS
+from ui.styles import current_qss
+from label_sizes import LABEL_SIZES, DEFAULT_SIZE_KEY
+from label_templates import clean_templates
 
 
 class SettingsDialog(QDialog):
     def __init__(self, parent, config: dict):
         super().__init__(parent)
         self.config = config
+        self.templates = copy.deepcopy(self.config.get('label_templates') or {})
         self.setWindowTitle('Настройки приложения')
-        theme = config.get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
         self.setMinimumWidth(480)
 
         self._build_ui()
@@ -36,16 +39,42 @@ class SettingsDialog(QDialog):
         # --- Принтер ---
         self.printer_combo = QComboBox()
         printers = list_printers()
+        current = self.config.get('printer_name') or get_default_printer()
+        if current and current not in printers:
+            printers = [current] + printers
         if not printers:
             self.printer_combo.addItem('— принтеры не найдены —', userData=None)
         else:
             for p in printers:
                 self.printer_combo.addItem(p, userData=p)
-
-        current = self.config.get('printer_name') or get_default_printer()
-        if current in printers:
-            self.printer_combo.setCurrentIndex(printers.index(current))
+            if current in printers:
+                self.printer_combo.setCurrentIndex(printers.index(current))
         form.addRow('Принтер по умолчанию:', self.printer_combo)
+
+        # Физический размер этикетки
+        self.size_combo = QComboBox()
+        for key, cfg_size in LABEL_SIZES.items():
+            self.size_combo.addItem(cfg_size["name"], userData=key)
+
+        current_size = self.config.get('label_size', '58x60')
+        idx = self.size_combo.findData(current_size)
+        if idx >= 0:
+            self.size_combo.setCurrentIndex(idx)
+
+        self.size_combo.setToolTip(
+            'Физический размер этикетки, которая заряжена в принтер.\n'
+            'Должен совпадать с настройкой размера в драйвере принтера.'
+        )
+        form.addRow('Размер этикетки:', self.size_combo)
+
+        self.template_btn = QPushButton('🎨 Настроить внешний вид…')
+        self.template_btn.setProperty('class', 'secondary')
+        self.template_btn.setToolTip(
+            'Открыть визуальный редактор шаблона этикетки:\n'
+            'расположение и текст полей, шрифты, линии'
+        )
+        self.template_btn.clicked.connect(self._edit_template)
+        form.addRow('Шаблон этикетки:', self.template_btn)
 
         # --- Пауза между этикетками ---
         self.delay_spin = QSpinBox()
@@ -59,14 +88,20 @@ class SettingsDialog(QDialog):
         )
         form.addRow('Пауза между этикетками:', self.delay_spin)
 
-        # --- Автосинхронизация (в минутах) ---
+        # --- Автосинхронизация ---
+        self.auto_sync_on_start_check = QCheckBox('Синхронизировать при запуске')
+        self.auto_sync_on_start_check.setChecked(
+            bool(self.config.get('auto_sync_on_start', False))
+        )
+        form.addRow('Автосинхронизация при старте:', self.auto_sync_on_start_check)
+
         self.auto_sync_spin = QSpinBox()
         self.auto_sync_spin.setRange(0, 1440)
         self.auto_sync_spin.setSingleStep(5)
         self.auto_sync_spin.setSuffix(' мин')
         self.auto_sync_spin.setSpecialValueText('выкл.')
         self.auto_sync_spin.setValue(int(self.config.get('auto_sync_minutes', 0)))
-        form.addRow('Автосинхронизация:', self.auto_sync_spin)
+        form.addRow('Автосинхронизация по таймеру:', self.auto_sync_spin)
 
         # --- Тема ---
         self.theme_combo = QComboBox()
@@ -75,7 +110,7 @@ class SettingsDialog(QDialog):
         theme = self.config.get('theme', 'light')
         self.theme_combo.setCurrentIndex(0 if theme == 'light' else 1)
         form.addRow('Тема:', self.theme_combo)
-        
+
         # --- Размер интерфейса ---
         self.scale_combo = QComboBox()
         self.scale_combo.addItem('Обычный', userData='normal')
@@ -85,7 +120,7 @@ class SettingsDialog(QDialog):
         idx = {'normal': 0, 'large': 1, 'xlarge': 2}.get(scale, 0)
         self.scale_combo.setCurrentIndex(idx)
         form.addRow('Размер интерфейса:', self.scale_combo)
-        
+
         # --- Удалённая печать с сайта ---
         self.remote_print_check = QCheckBox('Разрешить печать с сайта')
         self.remote_print_check.setChecked(
@@ -97,13 +132,24 @@ class SettingsDialog(QDialog):
         )
         form.addRow('Печать с сайта:', self.remote_print_check)
 
+        # --- Проверка обновлений ---
+        self.update_check = QCheckBox('Проверять обновления при запуске')
+        self.update_check.setChecked(
+            bool(self.config.get('check_updates_on_start', True))
+        )
+        self.update_check.setToolTip(
+            'Раз в сутки проверять новые версии на GitHub.\n'
+            'Проверить вручную можно в меню «Ещё» → «Проверить обновления».'
+        )
+        form.addRow('Обновления:', self.update_check)
+
         layout.addLayout(form)
 
         hint = QLabel(
             'Подсказка по паузе: если при печати корзины принтер иногда\n'
             'пропускает этикетки — увеличьте до 400–600 мс.'
         )
-        hint.setStyleSheet('color: #6c757d; font-size: 11px;')
+        hint.setProperty('class', 'hint')
         layout.addWidget(hint)
 
         # --- Кнопки ---
@@ -122,6 +168,13 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(btns)
 
+    def _edit_template(self):
+        from ui.label_template_dialog import LabelTemplateDialog
+        size_key = self.size_combo.currentData() or DEFAULT_SIZE_KEY
+        dlg = LabelTemplateDialog(self, size_key, self.templates)
+        if dlg.exec_() == LabelTemplateDialog.Accepted:
+            self.templates = dlg.get_templates()
+
     def _save(self):
         printer = self.printer_combo.currentData()
         if printer:
@@ -129,9 +182,21 @@ class SettingsDialog(QDialog):
 
         self.config['print_delay_ms'] = int(self.delay_spin.value())
         self.config['auto_sync_minutes'] = int(self.auto_sync_spin.value())
+        self.config['auto_sync_on_start'] = bool(
+            self.auto_sync_on_start_check.isChecked()
+        )
         self.config['theme'] = self.theme_combo.currentData()
         self.config['ui_scale'] = self.scale_combo.currentData()
-        self.config['remote_print_enabled'] = bool(self.remote_print_check.isChecked())
+        self.config['remote_print_enabled'] = bool(
+            self.remote_print_check.isChecked()
+        )
+        self.config['check_updates_on_start'] = bool(
+            self.update_check.isChecked()
+        )
+        self.config['label_templates'] = clean_templates(self.templates)
+
+        size_key = self.size_combo.currentData()
+        settings.apply_label_size(self.config, size_key)
 
         settings.save_config(self.config)
         self.accept()

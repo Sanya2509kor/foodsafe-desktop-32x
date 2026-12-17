@@ -6,10 +6,9 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt
 
-import settings
 import local_db
-from api_client import ApiClient, ApiError
-from ui.styles import MAIN_QSS, DARK_QSS
+from api_client import ApiError
+from ui.styles import current_qss
 
 
 class EmployeesDialog(QDialog):
@@ -20,8 +19,7 @@ class EmployeesDialog(QDialog):
         self.est_id = establishment['id']
 
         self.setWindowTitle(f'Сотрудники — {establishment["name"]}')
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
         self.resize(560, 640)
 
         self._build_ui()
@@ -90,25 +88,23 @@ class EmployeesDialog(QDialog):
 
         left = QVBoxLayout()
         name = QLabel(emp['name'])
-        style = 'font-weight: 600; font-size: 15px;'
+        name.setProperty('class', 'item-title')
         if not emp.get('is_active'):
-            style += ' color: #adb5bd;'
-        name.setStyleSheet(style)
+            name.setStyleSheet('color: #adb5bd;')
         left.addWidget(name)
 
         if emp.get('position'):
             pos = QLabel(emp['position'])
-            pos.setStyleSheet('color: #6c757d; font-size: 12px;')
+            pos.setProperty('class', 'item-sub')
             left.addWidget(pos)
 
         lay.addLayout(left, 1)
 
         # Статус
         status = QLabel('Активен' if emp.get('is_active') else 'Отключён')
+        status.setProperty('class', 'status-badge')
         status.setStyleSheet(
-            'background: #198754; color: white; padding: 2px 8px; border-radius: 8px;'
-            if emp.get('is_active') else
-            'background: #6c757d; color: white; padding: 2px 8px; border-radius: 8px;'
+            'background: #198754;' if emp.get('is_active') else 'background: #6c757d;'
         )
         lay.addWidget(status)
 
@@ -208,5 +204,9 @@ class EmployeesDialog(QDialog):
         try:
             data = self.api.employees(self.est_id)
             local_db.save_employees(self.est_id, data['employees'])
-        except ApiError:
-            pass
+            return True
+        except ApiError as e:
+            QMessageBox.warning(
+                self, 'Обновление списка',
+                f'Операция выполнена, но список не обновился: {e}')
+            return False

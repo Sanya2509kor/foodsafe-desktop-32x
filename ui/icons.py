@@ -1,22 +1,14 @@
 # ui/icons.py
-import os
 from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor
-from PyQt5.QtCore import QSize, Qt, QByteArray
+from PyQt5.QtCore import Qt, QByteArray
 from PyQt5.QtSvg import QSvgRenderer
 
-from paths import app_dir
+from paths import assets_dir
 
 
 def _icons_dir():
     """Папка с SVG-иконками."""
-    candidates = [
-        app_dir() / 'assets' / 'icons',
-        app_dir() / '_internal' / 'assets' / 'icons',
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return candidates[0]
+    return assets_dir() / 'icons'
 
 
 # Кэш иконок, чтобы не перерисовывать
@@ -34,19 +26,15 @@ def icon(name: str, color: str = '#212529', size: int = 24) -> QIcon:
 
     path = _icons_dir() / f'{name}.svg'
     if not path.exists():
-        # Fallback — пустая иконка
         icon_obj = QIcon()
         _CACHE[key] = icon_obj
         return icon_obj
 
-    # Загружаем SVG, красим, отдаём в QIcon
     with open(path, 'rb') as f:
         svg_data = f.read()
 
-    # Заменяем все currentColor / stroke="..." на наш цвет
     svg_text = svg_data.decode('utf-8')
     svg_text = svg_text.replace('currentColor', color)
-    # Если SVG не использует currentColor — красим через QPainter
     svg_bytes = QByteArray(svg_text.encode('utf-8'))
 
     renderer = QSvgRenderer(svg_bytes)

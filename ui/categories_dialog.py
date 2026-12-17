@@ -6,10 +6,9 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt
 
-import settings
 import local_db
-from api_client import ApiClient, ApiError
-from ui.styles import MAIN_QSS, DARK_QSS
+from api_client import ApiError
+from ui.styles import current_qss
 
 
 class CategoriesDialog(QDialog):
@@ -20,8 +19,7 @@ class CategoriesDialog(QDialog):
         self.est_id = establishment['id']
 
         self.setWindowTitle(f'Категории — {establishment["name"]}')
-        theme = settings.load_config().get('theme', 'light')
-        self.setStyleSheet(DARK_QSS if theme == 'dark' else MAIN_QSS)
+        self.setStyleSheet(current_qss())
         self.resize(660, 640)
 
         self._build_ui()
@@ -94,18 +92,16 @@ class CategoriesDialog(QDialog):
 
         left = QVBoxLayout()
         name = QLabel(cat['name'])
-        style = 'font-weight: 600; font-size: 15px;'
+        name.setProperty('class', 'item-title')
         if not cat.get('is_active'):
-            style += ' color: #adb5bd;'
-        name.setStyleSheet(style)
+            name.setStyleSheet('color: #adb5bd;')
         left.addWidget(name)
         lay.addLayout(left, 1)
 
         status = QLabel('Активна' if cat.get('is_active') else 'Выкл.')
+        status.setProperty('class', 'status-badge')
         status.setStyleSheet(
-            'background: #198754; color: white; padding: 2px 8px; border-radius: 8px;'
-            if cat.get('is_active') else
-            'background: #6c757d; color: white; padding: 2px 8px; border-radius: 8px;'
+            'background: #198754;' if cat.get('is_active') else 'background: #6c757d;'
         )
         lay.addWidget(status)
 
@@ -158,7 +154,7 @@ class CategoriesDialog(QDialog):
 
         try:
             self.api.category_update(self.est_id, cat['id'], name.strip(),
-                                     color_hex, cat.get('order', 0))
+                                     color_hex, cat.get('order_num', 0))
         except ApiError as e:
             QMessageBox.warning(self, 'Ошибка', str(e))
             return
@@ -195,5 +191,9 @@ class CategoriesDialog(QDialog):
         try:
             data = self.api.categories(self.est_id)
             local_db.save_categories(self.est_id, data['categories'])
-        except ApiError:
-            pass
+            return True
+        except ApiError as e:
+            QMessageBox.warning(
+                self, 'Обновление списка',
+                f'Операция выполнена, но список не обновился: {e}')
+            return False
