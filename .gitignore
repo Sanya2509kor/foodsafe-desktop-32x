@@ -3,7 +3,7 @@ venv32
 dist
 __pycache__
 build
-
+product_labels
 .specc
 
 # Локальные данные и секреты (API-ключ, БД, логи)

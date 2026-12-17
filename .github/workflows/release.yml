@@ -1,0 +1,143 @@
+name: Авторелиз
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Пересобрать и перезалить уже существующий релиз'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+# Не запускаем два релиза одновременно (например, push в master и push тега)
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Определить версию
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path version.py -Pattern "APP_VERSION\s*=\s*'([^']+)'").Matches[0].Groups[1].Value.Trim()
+          if (-not $version) { throw 'Не удалось прочитать APP_VERSION из version.py' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -ne "v$version") {
+              throw "Тег $tag не совпадает с версией в version.py: v$version"
+            }
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Версия: $version, тег: $tag"
+
+      - name: Проверить наличие релиза
+        id: release_check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $exists = $false
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" -Headers $headers -ErrorAction Stop | Out-Null
+            $exists = $true
+          } catch {
+            $exists = $false
+          }
+          $force = "${{ github.event.inputs.force }}" -ieq 'true'
+          $shouldBuild = (-not $exists) -or $force
+          Write-Host "Релиз $tag существует: $exists; пересборка: $force; собираем: $shouldBuild"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "should_build=$($shouldBuild.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Python 3.9 (32-bit)
+        if: steps.release_check.outputs.should_build == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9.13'
+          architecture: 'x86'
+          cache: 'pip'
+
+      - name: Установить зависимости
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Собрать FoodSafe.exe
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean FoodSafe.spec
+          if (-not (Test-Path 'dist/FoodSafe/FoodSafe.exe')) {
+            throw 'Сборка не создала dist/FoodSafe/FoodSafe.exe'
+          }
+          Get-Item 'dist/FoodSafe/FoodSafe.exe' | Select-Object FullName, Length
+
+      - name: Упаковать архив
+        id: package
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $zipName = "FoodSafe-$version-win32.zip"
+          $stage = 'release_stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -Path 'dist/FoodSafe' -Destination (Join-Path $stage 'FoodSafe') -Recurse
+          @"
+          FoodSafe $version (Windows, 32-bit)
+          Запуск: FoodSafe.exe
+          Данные и настройки хранятся в папке data рядом с FoodSafe.exe.
+          "@ | Set-Content -Path (Join-Path $stage 'FoodSafe/README.txt') -Encoding UTF8
+          Compress-Archive -Path (Join-Path $stage 'FoodSafe') -DestinationPath $zipName -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLower()
+          "sha256:$hash" | Set-Content -Path "$zipName.sha256" -Encoding ascii
+          "zip=$zipName" >> $env:GITHUB_OUTPUT
+          Write-Host "Создан $zipName ($((Get-Item $zipName).Length) байт), SHA256: $hash"
+
+      - name: Опубликовать релиз
+        if: steps.release_check.outputs.should_build == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $zip = "${{ steps.package.outputs.zip }}"
+          $repo = "$env:GITHUB_REPOSITORY"
+          if ("${{ steps.release_check.outputs.exists }}" -eq 'true') {
+            gh release upload $tag $zip "$zip.sha256" --clobber --repo $repo
+          } else {
+            $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+            if ($remoteTag) {
+              gh release create $tag $zip "$zip.sha256" --repo $repo --title "FoodSafe $version" --generate-notes
+            } else {
+              gh release create $tag $zip "$zip.sha256" --repo $repo --title "FoodSafe $version" --generate-notes --target "$env:GITHUB_SHA"
+            }
+          }
+          Write-Host "Релиз $tag опубликован"

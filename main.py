@@ -10,6 +10,7 @@ import settings
 from ui.login_window import LoginWindow
 from ui.main_window import MainWindow
 from paths import data_dir, logs_dir, icon_file
+from updater import cleanup_update_temp
 
 
 def setup_logging():
@@ -50,6 +51,7 @@ def install_excepthooks():
 def main():
     setup_logging()
     install_excepthooks()
+    cleanup_update_temp()
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)

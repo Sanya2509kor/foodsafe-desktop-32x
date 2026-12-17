@@ -1,12 +1,15 @@
 # ui/cart_window.py
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QWidget, QFrame, QMessageBox, QSpinBox
+    QScrollArea, QWidget, QFrame, QMessageBox, QSpinBox,
+    QAbstractSpinBox,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QSize
 
+import settings
 import local_db
-from ui.styles import current_qss
+from ui.icons import icon, pixmap
+from ui.styles import current_qss, current_palette
 
 
 class CartWindow(QDialog):
@@ -19,20 +22,34 @@ class CartWindow(QDialog):
         self.print_batch_callback = print_batch_callback
         self.sync_callback = sync_callback
 
+        self._colors = current_palette()
+        self._scale = settings.get_ui_scale(settings.load_config())
         self.setStyleSheet(current_qss())
         self.setWindowTitle(f"Корзина — {establishment['name']}")
-        self.resize(720, 620)
+        self.resize(760, 640)
 
         self._build_ui()
 
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+    def _px(self, value):
+        return int(round(value * self._scale))
 
-        title = QLabel(f"🛒 Корзина — {self.establishment['name']}")
+    def _build_ui(self):
+        c = self._colors
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(self._px(20), self._px(20),
+                                  self._px(20), self._px(20))
+        layout.setSpacing(self._px(12))
+
+        header = QHBoxLayout()
+        header.setSpacing(self._px(10))
+        ic = QLabel()
+        ic.setPixmap(pixmap('shopping-cart', c['accent_text'], self._px(26)))
+        ic.setFixedSize(self._px(26), self._px(26))
+        header.addWidget(ic)
+        title = QLabel(f"Корзина — {self.establishment['name']}")
         title.setProperty('class', 'title')
-        layout.addWidget(title)
+        header.addWidget(title, 1)
+        layout.addLayout(header)
 
         self.subtitle = QLabel()
         self.subtitle.setProperty('class', 'subtitle')
@@ -49,14 +66,25 @@ class CartWindow(QDialog):
         # Кнопки
         btn_row = QHBoxLayout()
 
+        btn_row.setSpacing(self._px(8))
+        action_sz = QSize(self._px(18), self._px(18))
+
         # Синхронизация корзины с сервером
-        self.sync_btn = QPushButton('🔄 Синхронизировать с сервером')
+        self.sync_btn = QPushButton(' Синхронизировать с сервером')
         self.sync_btn.setProperty('class', 'secondary')
+        self.sync_btn.setIcon(icon('refresh', c['text'], self._px(18)))
+        self.sync_btn.setIconSize(action_sz)
+        self.sync_btn.setCursor(Qt.PointingHandCursor)
+        self.sync_btn.setMinimumHeight(self._px(44))
         self.sync_btn.clicked.connect(self._sync_from_server)
         btn_row.addWidget(self.sync_btn)
 
-        clear_btn = QPushButton('🗑 Очистить')
+        clear_btn = QPushButton(' Очистить')
         clear_btn.setProperty('class', 'danger')
+        clear_btn.setIcon(icon('trash', '#ffffff', self._px(18)))
+        clear_btn.setIconSize(action_sz)
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setMinimumHeight(self._px(44))
         clear_btn.clicked.connect(self._clear_cart)
         btn_row.addWidget(clear_btn)
 
@@ -64,11 +92,17 @@ class CartWindow(QDialog):
 
         close_btn = QPushButton('Закрыть')
         close_btn.setProperty('class', 'secondary')
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setMinimumHeight(self._px(44))
         close_btn.clicked.connect(self.reject)
         btn_row.addWidget(close_btn)
 
-        self.print_all_btn = QPushButton('🖨 Печать всех')
+        self.print_all_btn = QPushButton(' Печать всех')
         self.print_all_btn.setProperty('class', 'success')
+        self.print_all_btn.setIcon(icon('printer', '#ffffff', self._px(18)))
+        self.print_all_btn.setIconSize(action_sz)
+        self.print_all_btn.setCursor(Qt.PointingHandCursor)
+        self.print_all_btn.setMinimumHeight(self._px(44))
         self.print_all_btn.clicked.connect(self._print_all)
         btn_row.addWidget(self.print_all_btn)
 
@@ -116,46 +150,84 @@ class CartWindow(QDialog):
             self.inner.setUpdatesEnabled(True)
 
     def _build_item(self, item):
+        c = self._colors
         f = QFrame()
         f.setProperty('class', 'cart-item')
         lay = QHBoxLayout(f)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(10)
+        lay.setContentsMargins(self._px(14), self._px(10),
+                               self._px(14), self._px(10))
+        lay.setSpacing(self._px(10))
 
         left = QVBoxLayout()
+        left.setSpacing(self._px(3))
         name = QLabel(item['name'])
         name.setProperty('class', 'item-title')
+        name.setWordWrap(True)
         left.addWidget(name)
 
-        meta = QLabel(
-            f"{item.get('storage_temperature', '')}  •  "
-            f"{item.get('storage_period_text', '')}"
-        )
-        meta.setProperty('class', 'card-meta')
-        left.addWidget(meta)
+        meta_parts = [p for p in (item.get('storage_temperature', ''),
+                                  item.get('storage_period_text', '')) if p]
+        if meta_parts:
+            meta = QLabel('  •  '.join(meta_parts))
+            meta.setProperty('class', 'card-meta')
+            left.addWidget(meta)
         lay.addLayout(left, 1)
 
-        # Количество
+        # Количество: [-] [N] [+]
+        stepper = QHBoxLayout()
+        stepper.setContentsMargins(0, 0, 0, 0)
+        stepper.setSpacing(self._px(4))
+
+        minus = QPushButton()
+        minus.setProperty('class', 'step-btn')
+        minus.setIcon(icon('minus', c['text'], self._px(16)))
+        minus.setIconSize(QSize(self._px(16), self._px(16)))
+        minus.setCursor(Qt.PointingHandCursor)
+        minus.setToolTip('Уменьшить количество')
+        stepper.addWidget(minus)
+
         qty = QSpinBox()
         qty.setRange(0, 999)
-        qty.setValue(item['quantity'])
-        qty.setMinimumWidth(70)
+        qty.setValue(int(item['quantity']))
+        qty.setAlignment(Qt.AlignCenter)
+        qty.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        qty.setProperty('noButtons', True)
+        qty.setFixedWidth(self._px(56))
+        qty.setMinimumHeight(self._px(40))
         qty.valueChanged.connect(
             lambda val, it=item: self._on_quantity_changed(it, val)
         )
-        lay.addWidget(qty)
+        stepper.addWidget(qty)
+
+        plus = QPushButton()
+        plus.setProperty('class', 'step-btn')
+        plus.setIcon(icon('plus', c['text'], self._px(16)))
+        plus.setIconSize(QSize(self._px(16), self._px(16)))
+        plus.setCursor(Qt.PointingHandCursor)
+        plus.setToolTip('Увеличить количество')
+        stepper.addWidget(plus)
+
+        minus.clicked.connect(qty.stepDown)
+        plus.clicked.connect(qty.stepUp)
+        lay.addLayout(stepper)
 
         # Печать одной позиции (все штуки)
-        print_btn = QPushButton('Печать')
+        print_btn = QPushButton(' Печать')
         print_btn.setProperty('class', 'success')
+        print_btn.setIcon(icon('printer', '#ffffff', self._px(17)))
+        print_btn.setIconSize(QSize(self._px(17), self._px(17)))
+        print_btn.setMinimumHeight(self._px(44))
+        print_btn.setCursor(Qt.PointingHandCursor)
         print_btn.clicked.connect(lambda: self._print_one(item))
         lay.addWidget(print_btn)
 
         # Удалить
-        del_btn = QPushButton('🗑')
-        del_btn.setProperty('class', 'secondary')
-        del_btn.setFixedWidth(40)
+        del_btn = QPushButton()
+        del_btn.setProperty('class', 'icon-btn')
+        del_btn.setIcon(icon('trash', c['danger_text'], self._px(19)))
+        del_btn.setIconSize(QSize(self._px(19), self._px(19)))
         del_btn.setToolTip('Удалить из корзины')
+        del_btn.setCursor(Qt.PointingHandCursor)
         del_btn.clicked.connect(lambda: self._remove_item(item['id']))
         lay.addWidget(del_btn)
 
@@ -249,11 +321,11 @@ class CartWindow(QDialog):
             return
 
         self.sync_btn.setEnabled(False)
-        self.sync_btn.setText('⏳ Синхронизация…')
+        self.sync_btn.setText(' Синхронизация…')
         self.sync_callback(self._on_sync_done)
 
     def _on_sync_done(self, ok, count=0):
         self.sync_btn.setEnabled(True)
-        self.sync_btn.setText('🔄 Синхронизировать с сервером')
+        self.sync_btn.setText(' Синхронизировать с сервером')
         if ok:
             self._reload()

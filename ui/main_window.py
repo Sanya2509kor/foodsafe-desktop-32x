@@ -6,21 +6,21 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Optional
 
-from PyQt5.QtCore import Qt, QTimer, QSize, QThreadPool
-from PyQt5.QtGui import QIcon, QKeySequence
+from PyQt5.QtCore import Qt, QTimer, QSize, QThreadPool, QEvent, QRectF, QPoint
+from PyQt5.QtGui import QIcon, QKeySequence, QPainter, QColor
 from PyQt5.QtWidgets import (
     QLineEdit, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QPushButton, QListWidget, QListWidgetItem,
     QScrollArea, QFrame, QMessageBox, QGridLayout, QSizePolicy,
     QProgressDialog, QSystemTrayIcon, QMenu, QAction, QStyle,
-    QApplication, QShortcut
+    QApplication, QShortcut, QStyledItemDelegate, QAbstractItemView,
 )
 
 import settings
 import local_db
 from api_client import ApiClient, ApiError
 from printer import get_default_printer, print_image_tspl
-from ui.styles import build_qss
+from ui.styles import build_qss, get_palette
 from ui.label_card import LabelCard
 from ui.cart_window import CartWindow
 from ui.create_label_dialog import CreateLabelDialog
@@ -28,7 +28,7 @@ from label_renderer import render_label_pixmap
 from label_sizes import get_size
 from label_templates import get_label_template
 from version import APP_VERSION
-from ui.icons import icon
+from ui.icons import icon, pixmap
 from ui.workers import (
     SyncWorker, CartSyncWorker, PrintBatchWorker, UpdateCheckWorker,
 )
@@ -46,6 +46,101 @@ def _save_pixmap_temp(pm) -> str:
     return path
 
 
+ROLE_COUNT = Qt.UserRole + 1
+ROLE_COLOR = Qt.UserRole + 2
+ROLE_NAME = Qt.UserRole + 3
+
+
+class CategoryDelegate(QStyledItemDelegate):
+    """Отрисовка строки категории: цветная точка, название и счётчик."""
+
+    def __init__(self, parent=None, scale=1.0, colors=None):
+        super().__init__(parent)
+        self.scale = scale
+        self.colors = colors or get_palette('light')
+
+    def _px(self, value):
+        return int(round(value * self.scale))
+
+    def set_style(self, scale, colors):
+        self.scale = scale
+        self.colors = colors
+
+    def sizeHint(self, option, index):
+        return QSize(self._px(100), self._px(44))
+
+    def paint(self, painter, option, index):
+        c = self.colors
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        rect = option.rect.adjusted(
+            self._px(2), self._px(2), -self._px(2), -self._px(2))
+        selected = bool(option.state & QStyle.State_Selected)
+        hover = bool(option.state & QStyle.State_MouseOver)
+
+        if selected:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(c['selected_bg']))
+            painter.drawRoundedRect(rect, self._px(9), self._px(9))
+            bar = QRectF(rect.left() + self._px(3),
+                         rect.top() + self._px(9),
+                         self._px(3),
+                         rect.height() - self._px(18))
+            painter.setBrush(QColor(c['accent']))
+            painter.drawRoundedRect(bar, 1.5, 1.5)
+        elif hover:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(c['hover_bg']))
+            painter.drawRoundedRect(rect, self._px(9), self._px(9))
+
+        key = index.data(Qt.UserRole)
+        dot_color = index.data(ROLE_COLOR)
+        if not dot_color:
+            dot_color = c['accent'] if key == 'all' else c['text_muted']
+        r = self._px(4)
+        cx = rect.left() + self._px(17)
+        cy = rect.center().y()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(dot_color))
+        painter.drawEllipse(QRectF(cx - r, cy - r, 2 * r, 2 * r))
+
+        font = painter.font()
+        font.setPixelSize(self._px(14))
+        font.setBold(selected)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+
+        count = index.data(ROLE_COUNT)
+        count_text = str(count) if count is not None else ''
+        pill_w = fm.horizontalAdvance(count_text) + self._px(14) if count_text else 0
+        text_left = rect.left() + self._px(29)
+        text_right = rect.right() - self._px(10) - pill_w
+        name = index.data(ROLE_NAME) or index.data(Qt.DisplayRole) or ''
+        elided = fm.elidedText(str(name), Qt.ElideRight,
+                               max(10, text_right - text_left))
+        painter.setPen(QColor(c['selected_text'] if selected else c['text']))
+        painter.drawText(
+            QRectF(text_left, rect.top(), max(10, text_right - text_left), rect.height()),
+            Qt.AlignVCenter | Qt.AlignLeft, elided)
+
+        if count_text:
+            pill_h = self._px(22)
+            pill = QRectF(rect.right() - self._px(10) - pill_w,
+                          rect.center().y() - pill_h / 2, pill_w, pill_h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(c['accent'] if selected else c['surface_alt']))
+            painter.drawRoundedRect(pill, pill_h / 2, pill_h / 2)
+            font2 = painter.font()
+            font2.setPixelSize(self._px(11))
+            font2.setBold(True)
+            painter.setFont(font2)
+            painter.setPen(QColor(c['on_accent'] if selected else c['text_dim']))
+            painter.drawText(pill, Qt.AlignCenter, count_text)
+
+        painter.restore()
+
+
 class MainWindow(QMainWindow):
     SCALE_VALUES = settings.SCALE_VALUES
     SCALE_CYCLE = ['normal', 'large', 'xlarge']
@@ -61,6 +156,11 @@ class MainWindow(QMainWindow):
         self.selected_category = 'all'
         self.search_text = ''
         self._last_cols = None
+        self._compact = None
+        self._grid_cols = 0
+        self._cat_entries = []
+        self._chip_buttons = {}
+        self._search_action = None
 
         self._thread_pool = QThreadPool.globalInstance()
         self._poll_in_progress = False
@@ -98,14 +198,15 @@ class MainWindow(QMainWindow):
         self._auto_sync_timer.timeout.connect(lambda: self._sync(silent=True))
 
         self._build_ui()
+        self.resize(1280, 800)
         self._apply_theme()
         self._init_tray()
+        self._apply_responsive()
 
         title = 'FoodSafe — Маркировки'
         if offline:
             title += ' (оффлайн)'
         self.setWindowTitle(title)
-        self.resize(1280, 800)
 
         # Таймер опроса заданий удалённой печати
         self._print_timer = QTimer(self)
@@ -138,157 +239,214 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ============ ВЕРХНЯЯ ПАНЕЛЬ — СТРОКА 1 ============
+        # ============ ШАПКА ============
+        header = QFrame()
+        header.setObjectName('header')
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(0)
+
+        # --- Строка 1: бренд, заведение, сотрудник, сервисные кнопки ---
         top = QFrame()
         top.setObjectName('topbar')
         top_layout = QHBoxLayout(top)
-        top_layout.setContentsMargins(10, 6, 10, 6)
-        top_layout.setSpacing(6)
+        top_layout.setContentsMargins(14, 8, 14, 6)
+        top_layout.setSpacing(8)
 
-        brand = QLabel(' FoodSafe')
-        brand.setPixmap(icon('tag', '#0d6efd', 22).pixmap(22, 22))
-        brand.setObjectName('brand')
-        top_layout.addWidget(brand)
+        self._brand_logo = QLabel()
+        self._brand_logo.setFixedSize(30, 30)
+        self._brand_logo.setAlignment(Qt.AlignCenter)
+        top_layout.addWidget(self._brand_logo)
 
-        # --- Заведение ---
-        top_layout.addWidget(QLabel('Заведение'))
+        self.brand_text = QLabel('FoodSafe')
+        self.brand_text.setObjectName('brand')
+        top_layout.addWidget(self.brand_text)
+
+        self.est_label = QLabel('Заведение')
+        self.est_label.setProperty('class', 'field-label')
+        top_layout.addWidget(self.est_label)
+
         self.est_combo = QComboBox()
-        self.est_combo.setMinimumWidth(140)
+        self.est_combo.setMinimumWidth(120)
+        self.est_combo.setMaximumWidth(340)
         self.est_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.est_combo.setToolTip('Заведение')
         self.est_combo.currentIndexChanged.connect(self._on_establishment_changed)
-        top_layout.addWidget(self.est_combo)
+        top_layout.addWidget(self.est_combo, 100)
 
-        # --- Сотрудник ---
-        top_layout.addWidget(QLabel('Сотрудник'))
+        self.emp_label = QLabel('Сотрудник')
+        self.emp_label.setProperty('class', 'field-label')
+        top_layout.addWidget(self.emp_label)
+
         self.emp_combo = QComboBox()
-        self.emp_combo.setMinimumWidth(120)
+        self.emp_combo.setMinimumWidth(110)
+        self.emp_combo.setMaximumWidth(380)
         self.emp_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.emp_combo.setToolTip('Сотрудник')
         self.emp_combo.currentIndexChanged.connect(self._on_employee_changed)
-        top_layout.addWidget(self.emp_combo)
+        top_layout.addWidget(self.emp_combo, 100)
 
-        # Кнопки-иконки
+        top_layout.addStretch(1)
+
         self.toggle_cats_btn = QPushButton()
-        self.toggle_cats_btn.setIcon(icon('menu'))
         self.toggle_cats_btn.setProperty('class', 'icon-btn')
         self.toggle_cats_btn.setCheckable(True)
         self.toggle_cats_btn.setChecked(True)
-        self.toggle_cats_btn.setToolTip('Скрыть/показать категории')
+        self.toggle_cats_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_cats_btn.setToolTip('Скрыть/показать категории (Ctrl+B)')
         self.toggle_cats_btn.clicked.connect(self._toggle_categories)
         top_layout.addWidget(self.toggle_cats_btn)
 
-        theme_btn = QPushButton()
-        theme_btn.setIcon(icon('sun'))
-        theme_btn.setProperty('class', 'icon-btn')
-        theme_btn.setToolTip('Тема')
-        theme_btn.clicked.connect(self._toggle_theme)
-        top_layout.addWidget(theme_btn)
+        self.theme_btn = QPushButton()
+        self.theme_btn.setProperty('class', 'icon-btn')
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
+        self.theme_btn.setToolTip('Переключить тему')
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        top_layout.addWidget(self.theme_btn)
 
-        scale_btn = QPushButton('A+')
-        scale_btn.setProperty('class', 'icon-btn')
-        scale_btn.setToolTip('Размер интерфейса')
-        scale_btn.clicked.connect(self._toggle_scale)
-        top_layout.addWidget(scale_btn)
+        self.scale_btn = QPushButton('A+')
+        self.scale_btn.setProperty('class', 'icon-btn')
+        self.scale_btn.setCursor(Qt.PointingHandCursor)
+        self.scale_btn.setToolTip('Размер интерфейса')
+        self.scale_btn.clicked.connect(self._toggle_scale)
+        top_layout.addWidget(self.scale_btn)
 
-        # Кнопка «Ещё» — меню с остальными действиями
         self.more_btn = QPushButton()
-        self.more_btn.setIcon(icon('more'))
         self.more_btn.setProperty('class', 'icon-btn')
+        self.more_btn.setCursor(Qt.PointingHandCursor)
         self.more_btn.setToolTip('Ещё')
         self.more_btn.clicked.connect(self._show_more_menu)
         top_layout.addWidget(self.more_btn)
 
-        root.addWidget(top)
+        header_layout.addWidget(top)
 
-        # ============ ВЕРХНЯЯ ПАНЕЛЬ — СТРОКА 2 ============
+        # --- Строка 2: поиск и основные действия ---
         top2 = QFrame()
         top2.setObjectName('topbar2')
         top2_layout = QHBoxLayout(top2)
-        top2_layout.setContentsMargins(10, 6, 10, 6)
-        top2_layout.setSpacing(6)
-
-        search_icon = QLabel('🔍')
-        top2_layout.addWidget(search_icon)
+        top2_layout.setContentsMargins(14, 0, 14, 10)
+        top2_layout.setSpacing(8)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText('Поиск...')
+        self.search_input.setPlaceholderText('Поиск по названию…')
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_changed)
+        self._search_action = self.search_input.addAction(
+            icon('search', '#64748b', 18), QLineEdit.LeadingPosition)
         top2_layout.addWidget(self.search_input, 1)
 
-        # Главные действия — компактно
-        self.sync_btn = QPushButton(' Синхронизация')
-        self.sync_btn.setIcon(icon('refresh', color='#ffffff', size=20))
-        self.sync_btn.setIconSize(QSize(20, 20))
+        self.sync_btn = QPushButton('Синхронизация')
         self.sync_btn.setProperty('class', 'secondary')
-        self.sync_btn.setToolTip('Синхронизация')
+        self.sync_btn.setIconSize(QSize(18, 18))
+        self.sync_btn.setCursor(Qt.PointingHandCursor)
+        self.sync_btn.setToolTip('Синхронизировать данные с сайтом')
         self.sync_btn.clicked.connect(self._sync)
         top2_layout.addWidget(self.sync_btn)
 
-        self.create_btn = QPushButton('➕')
+        self.create_btn = QPushButton('Создать')
         self.create_btn.setProperty('class', 'success')
+        self.create_btn.setIconSize(QSize(18, 18))
+        self.create_btn.setCursor(Qt.PointingHandCursor)
         self.create_btn.setToolTip('Создать маркировку')
         self.create_btn.clicked.connect(self._create_label)
         top2_layout.addWidget(self.create_btn)
 
-        self.cart_btn = QPushButton('🛒')
+        self.cart_btn = QPushButton('Корзина')
         self.cart_btn.setProperty('class', 'secondary')
+        self.cart_btn.setIconSize(QSize(18, 18))
+        self.cart_btn.setCursor(Qt.PointingHandCursor)
         self.cart_btn.setToolTip('Корзина')
         self.cart_btn.clicked.connect(self._open_cart)
         top2_layout.addWidget(self.cart_btn)
 
-        root.addWidget(top2)
+        header_layout.addWidget(top2)
+        root.addWidget(header)
 
         self.warn_banner = QLabel('')
+        self.warn_banner.setObjectName('warnBanner')
         self.warn_banner.setAlignment(Qt.AlignCenter)
-        self.warn_banner.setStyleSheet(
-            'background: #fff3cd; color: #856404; '
-            'padding: 8px 16px; font-weight: 600; '
-            'border-bottom: 1px solid #ffc107;'
-        )
         self.warn_banner.setVisible(False)
         root.addWidget(self.warn_banner)
 
         # ============ ОСНОВНАЯ ЧАСТЬ ============
-        body = QHBoxLayout()
-        body.setContentsMargins(16, 16, 16, 16)
-        body.setSpacing(14)
+        body_widget = QWidget()
+        body_widget.setObjectName('centralWidget')
+        self.body_layout = QHBoxLayout(body_widget)
+        self.body_layout.setContentsMargins(16, 14, 16, 14)
+        self.body_layout.setSpacing(14)
 
-        # Левая колонка — категории
+        # Левая колонка — категории (широкий экран)
         left = QFrame()
         left.setObjectName('sidebar')
-        left.setFixedWidth(240)
+        left.setFixedWidth(248)
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(10, 10, 10, 10)
+        left_layout.setContentsMargins(10, 12, 10, 10)
         left_layout.setSpacing(6)
         self.left_panel = left
 
         cat_title = QLabel('Категории')
-        cat_title.setStyleSheet('font-weight: 700; padding: 4px 6px;')
+        cat_title.setProperty('class', 'sidebar-title')
+        cat_title.setContentsMargins(8, 2, 8, 4)
         left_layout.addWidget(cat_title)
 
         self.cat_list = QListWidget()
+        self.cat_list.setObjectName('catList')
+        self.cat_list.setMouseTracking(True)
+        self.cat_list.setUniformItemSizes(True)
+        self.cat_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.cat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cat_list.setFrameShape(QFrame.NoFrame)
         self.cat_list.itemClicked.connect(self._on_category_clicked)
-        left_layout.addWidget(self.cat_list)
+        self.cat_list.itemActivated.connect(self._on_category_clicked)
+        self._cat_delegate = CategoryDelegate(
+            self, scale=1.0, colors=get_palette('light'))
+        self.cat_list.setItemDelegate(self._cat_delegate)
+        left_layout.addWidget(self.cat_list, 1)
 
-        body.addWidget(left)
+        self.body_layout.addWidget(left)
 
-        # Правая часть — карточки
-        right = QScrollArea()
-        right.setWidgetResizable(True)
+        # Правая часть — чипы категорий, заголовок и карточки
+        right_col = QWidget()
+        right_col.setObjectName('gridContainer')
+        right_layout = QVBoxLayout(right_col)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(10)
 
+        self.chips_scroll = QScrollArea()
+        self.chips_scroll.setObjectName('chipBar')
+        self.chips_scroll.setWidgetResizable(True)
+        self.chips_scroll.setFrameShape(QFrame.NoFrame)
+        self.chips_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chips_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.chips_inner = QWidget()
+        self.chips_inner.setObjectName('chipsInner')
+        self.chips_layout = QHBoxLayout(self.chips_inner)
+        self.chips_layout.setContentsMargins(0, 0, 0, 2)
+        self.chips_layout.setSpacing(6)
+        self.chips_layout.addStretch(1)
+        self.chips_scroll.setWidget(self.chips_inner)
+        self.chips_scroll.viewport().installEventFilter(self)
+        right_layout.addWidget(self.chips_scroll)
+
+        self.results_label = QLabel('')
+        self.results_label.setProperty('class', 'section-title')
+        right_layout.addWidget(self.results_label)
+
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setFrameShape(QFrame.NoFrame)
+        self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid_container = QWidget()
-        self.grid_container.setObjectName('centralWidget')
+        self.grid_container.setObjectName('gridContainer')
         self.grid = QGridLayout(self.grid_container)
-        self.grid.setSpacing(12)
-        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(14)
+        self.grid.setContentsMargins(0, 0, 4, 4)
         self.grid.setAlignment(Qt.AlignTop)
-        right.setWidget(self.grid_container)
+        self._grid_kind = 'grid'
+        self.right_scroll.setWidget(self.grid_container)
+        right_layout.addWidget(self.right_scroll, 1)
 
-        body.addWidget(right, 1)
-
-        body_widget = QWidget()
-        body_widget.setObjectName('centralWidget')
-        body_widget.setLayout(body)
+        self.body_layout.addWidget(right_col, 1)
         root.addWidget(body_widget, 1)
 
         # Статусбар
@@ -303,17 +461,142 @@ class MainWindow(QMainWindow):
         self.remote_label = QLabel('')
         self.remote_label.setProperty('class', 'hint')
         self.statusBar().addPermanentWidget(self.remote_label)
-
-        # Настройки
-        visible = self.config.get('categories_visible', True)
-        self.toggle_cats_btn.setChecked(visible)
-        self.left_panel.setVisible(visible)
+        self._update_remote_label()
 
         # Хоткеи
         QShortcut(QKeySequence('Ctrl+F'), self, activated=self.search_input.setFocus)
         QShortcut(QKeySequence('Escape'), self.search_input, activated=self.search_input.clear)
-        QShortcut(QKeySequence('Ctrl+B'), self, activated=self.toggle_cats_btn.toggle)
+        QShortcut(QKeySequence('Ctrl+B'), self, activated=self.toggle_cats_btn.click)
         QShortcut(QKeySequence('Ctrl+W'), self, activated=self.hide)
+
+    # ---------- Адаптивная раскладка ----------
+
+    def _theme(self):
+        return 'dark' if self.config.get('theme', 'light') == 'dark' else 'light'
+
+    def _colors(self):
+        return get_palette(self._theme())
+
+    def _px(self, value):
+        return int(round(value * settings.get_ui_scale(self.config)))
+
+    def _categories_visible(self):
+        return bool(self.config.get('categories_visible', True))
+
+    def _layout_metrics(self, width=None):
+        """(колонки, доступная ширина, узкий режим, отступ между карточками)."""
+        if width is None:
+            width = self.width()
+        scale = settings.get_ui_scale(self.config)
+        compact = width < int(round(1040 * scale))
+        margin = 12 if compact else 16
+        spacing = 12 if compact else 14
+        avail = width - 2 * margin
+        if not compact and self._categories_visible():
+            avail -= self._px(248) + spacing
+        avail = max(self._px(200), avail - 16)
+        gap = self._px(14)
+        target = 258 * scale
+        min_cols = 2 if avail >= self._px(420) else 1
+        if scale >= 1.5 - 1e-6:
+            # Максимальный размер: карточки шире, на узком экране — в одну
+            # колонку, чтобы название и кнопки было легко читать.
+            target = 290 * scale
+            min_cols = 1
+        cols = int(avail // target) if target > 0 else 3
+        cols = max(min_cols, min(6, cols))
+        return cols, avail, compact, gap
+
+    def _columns_for_width(self, width):
+        return self._layout_metrics(width)[0]
+
+    def _is_compact(self, width=None):
+        if width is None:
+            width = self.width()
+        return width < int(round(1040 * settings.get_ui_scale(self.config)))
+
+    def _repolish(self, widget):
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+    def _update_icons(self):
+        c = self._colors()
+        scale = settings.get_ui_scale(self.config)
+
+        def px(v):
+            return int(round(v * scale))
+
+        self._brand_logo.setFixedSize(px(30), px(30))
+        self._brand_logo.setPixmap(
+            pixmap('logo', c.get('accent_text', c['accent']), px(28)))
+
+        icon_sz = QSize(px(20), px(20))
+        self.toggle_cats_btn.setIconSize(icon_sz)
+        self.toggle_cats_btn.setIcon(icon('menu', c['text'], px(20)))
+        self.theme_btn.setIconSize(icon_sz)
+        theme_icon = 'sun' if self._theme() == 'light' else 'moon'
+        self.theme_btn.setIcon(icon(theme_icon, c['text'], px(20)))
+        self.more_btn.setIconSize(icon_sz)
+        self.more_btn.setIcon(icon('more', c['text'], px(20)))
+
+        action_sz = QSize(px(19), px(19))
+        self.sync_btn.setIconSize(action_sz)
+        self.sync_btn.setIcon(icon('refresh', c['text'], px(19)))
+        self.create_btn.setIconSize(action_sz)
+        self.create_btn.setIcon(icon('plus', '#ffffff', px(19)))
+        self.cart_btn.setIconSize(action_sz)
+        self.cart_btn.setIcon(icon('shopping-cart', c['text'], px(19)))
+        if self._search_action is not None:
+            self._search_action.setIcon(icon('search', c['text_dim'], px(18)))
+
+    def _apply_responsive(self):
+        """Переключает компактный (планшет) и широкий (ПК) режимы."""
+        compact = self._is_compact()
+        self._compact = compact
+
+        self.brand_text.setVisible(not compact)
+        self.est_label.setVisible(not compact)
+        self.emp_label.setVisible(not compact)
+        self.est_combo.setMinimumWidth(self._px(120))
+        self.est_combo.setMaximumWidth(self._px(340))
+        self.emp_combo.setMinimumWidth(self._px(110))
+        self.emp_combo.setMaximumWidth(self._px(380))
+
+        for btn, text in ((self.sync_btn, 'Синхронизация'),
+                          (self.create_btn, 'Создать')):
+            if compact:
+                btn.setText('')
+                btn.setProperty('compact', True)
+                side = self._px(44)
+                btn.setFixedSize(side, side)
+            else:
+                btn.setText(text)
+                btn.setProperty('compact', False)
+                btn.setMinimumSize(0, 0)
+                btn.setMaximumSize(16777215, 16777215)
+            self._repolish(btn)
+
+        visible = self._categories_visible()
+        self.toggle_cats_btn.blockSignals(True)
+        self.toggle_cats_btn.setChecked(visible)
+        self.toggle_cats_btn.blockSignals(False)
+
+        self.left_panel.setFixedWidth(self._px(248))
+        if compact:
+            self.left_panel.setVisible(False)
+            self.chips_scroll.setVisible(visible)
+            self.chips_scroll.setFixedHeight(self._px(58))
+        else:
+            self.left_panel.setVisible(visible)
+            self.chips_scroll.setVisible(False)
+
+        margin = 12 if compact else 16
+        self.body_layout.setContentsMargins(
+            margin, 10 if compact else 14, margin, margin)
+        self.body_layout.setSpacing(12 if compact else 14)
+
+        self._update_cart_counter()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -321,17 +604,39 @@ class MainWindow(QMainWindow):
             self._resize_timer.start()
 
     def _on_resize_debounce(self):
-        if self._columns_for_width(self.width()) != self._last_cols:
-            self._render_labels()
+        if not hasattr(self, 'grid'):
+            return
+        new_compact = self._is_compact()
+        cols, avail, compact, gap = self._layout_metrics()
+        old_compact = self._compact
+        if new_compact != old_compact:
+            self._apply_responsive()
+        if cols != self._last_cols or new_compact != old_compact:
+            self._refresh_cards_after_style()
+
+    def eventFilter(self, obj, event):
+        if (hasattr(self, 'chips_scroll')
+                and obj is self.chips_scroll.viewport()
+                and event.type() == QEvent.Wheel):
+            bar = self.chips_scroll.horizontalScrollBar()
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta:
+                bar.setValue(bar.value() - delta)
+                return True
+        return super().eventFilter(obj, event)
 
     def _update_remote_label(self):
+        c = self._colors()
         if not self.config.get('remote_print_enabled', True):
-            self.remote_label.setText('🖨  Приём с сайта: выкл')
+            self.remote_label.setText(
+                f'<span style="color:{c["status_off"]}">●</span>&nbsp; Приём с сайта: выкл')
             return
         if self.offline or not self.api:
-            self.remote_label.setText('🖨  Приём с сайта: нет связи')
+            self.remote_label.setText(
+                f'<span style="color:{c["status_warn"]}">●</span>&nbsp; Приём с сайта: нет связи')
         else:
-            self.remote_label.setText('🖨  Приём с сайта: вкл')
+            self.remote_label.setText(
+                f'<span style="color:{c["status_ok"]}">●</span>&nbsp; Приём с сайта: вкл')
 
     # ---------- Данные ----------
 
@@ -364,6 +669,7 @@ class MainWindow(QMainWindow):
         self.est_combo.blockSignals(False)
 
         if self.est_combo.count() > 0:
+            self.est_combo.setToolTip(self.est_combo.currentText())
             self._load_establishment(self.est_combo.currentData())
         else:
             self.current_est = None
@@ -383,18 +689,71 @@ class MainWindow(QMainWindow):
                 w.setParent(None)
                 w.deleteLater()
 
+    def _ensure_grid_layout(self, cols, gap):
+        """QGridLayout не раскладывает больше 128 строк, поэтому для одной
+        колонки используем QVBoxLayout."""
+        kind = 'vbox' if cols == 1 else 'grid'
+        if self._grid_kind != kind:
+            old = self.grid_container.layout()
+            if old is not None:
+                QWidget().setLayout(old)
+            if kind == 'vbox':
+                layout = QVBoxLayout(self.grid_container)
+            else:
+                layout = QGridLayout(self.grid_container)
+            layout.setContentsMargins(0, 0, 4, 4)
+            layout.setAlignment(Qt.AlignTop)
+            self.grid = layout
+            self._grid_kind = kind
+        self.grid.setSpacing(gap)
+        if kind == 'grid':
+            for i in range(max(cols, self.grid.columnCount())):
+                self.grid.setColumnStretch(i, 0)
+            for i in range(cols):
+                self.grid.setColumnStretch(i, 1)
+
     def _show_blocked_placeholder(self):
         self._clear_grid()
-        blocked = QLabel(
-            '🔒  Заведение заблокировано.\n'
+        c = self._colors()
+        self.results_label.setText('Заведение заблокировано')
+        cols, avail, compact, gap = self._layout_metrics()
+        self._last_cols = cols
+        self._ensure_grid_layout(cols, gap)
+
+        box = QWidget()
+        box.setProperty('class', 'blocked-placeholder')
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(self._px(24), self._px(48),
+                               self._px(24), self._px(48))
+        lay.setSpacing(self._px(10))
+        lay.setAlignment(Qt.AlignCenter)
+
+        ic = QLabel()
+        ic.setPixmap(pixmap('lock', c['text_muted'], self._px(48)))
+        ic.setAlignment(Qt.AlignCenter)
+        lay.addWidget(ic, 0, Qt.AlignHCenter)
+
+        title = QLabel('Заведение заблокировано')
+        title.setProperty('class', 'blocked-title')
+        title.setAlignment(Qt.AlignCenter)
+        lay.addWidget(title)
+
+        text = QLabel(
             'Продлите подписку на сайте и нажмите «Синхронизация»\n'
             'или выберите другое заведение.'
         )
-        blocked.setAlignment(Qt.AlignCenter)
-        blocked.setProperty('class', 'blocked-placeholder')
-        self.grid.addWidget(blocked, 0, 0)
+        text.setProperty('class', 'blocked-text')
+        text.setAlignment(Qt.AlignCenter)
+        text.setWordWrap(True)
+        lay.addWidget(text)
+
+        if self._grid_kind == 'vbox':
+            self.grid.addWidget(box)
+        else:
+            self.grid.addWidget(box, 0, 0, 1, cols)
 
     def _on_establishment_changed(self, idx):
+        self.est_combo.setToolTip(self.est_combo.currentText())
         est_id = self.est_combo.itemData(idx)
         if est_id:
             self._load_establishment(est_id)
@@ -472,9 +831,11 @@ class MainWindow(QMainWindow):
         else:
             self.emp_combo.setCurrentIndex(0)
 
+        self.emp_combo.setToolTip(self.emp_combo.currentText())
         self.emp_combo.blockSignals(False)
 
     def _on_employee_changed(self, idx):
+        self.emp_combo.setToolTip(self.emp_combo.currentText())
         if not self.current_est:
             return
         emp_id = self.emp_combo.itemData(idx)
@@ -497,52 +858,106 @@ class MainWindow(QMainWindow):
         return emp['name'] if emp else None
 
     def _render_categories(self):
+        entries = [{
+            'key': 'all',
+            'name': 'Все маркировки',
+            'count': len(self.labels),
+            'color': None,
+        }, {
+            'key': 'uncategorized',
+            'name': 'Без категории',
+            'count': sum(1 for l in self.labels
+                         if not l.get('category_id')),
+            'color': None,
+        }]
+        for c in self.categories:
+            entries.append({
+                'key': c['id'],
+                'name': c['name'],
+                'count': sum(1 for l in self.labels
+                             if l.get('category_id') == c['id']),
+                'color': c.get('color'),
+            })
+        keys = [e['key'] for e in entries]
+        if self.selected_category not in keys:
+            self.selected_category = 'all'
+        self._cat_entries = entries
+
         self.cat_list.setUpdatesEnabled(False)
         try:
             self.cat_list.clear()
-
-            all_item = QListWidgetItem(f"Все ({len(self.labels)})")
-            all_item.setData(Qt.UserRole, 'all')
-            self.cat_list.addItem(all_item)
-
-            uncat = [l for l in self.labels if not l.get('category_id')]
-            uncat_item = QListWidgetItem(f"Без категории ({len(uncat)})")
-            uncat_item.setData(Qt.UserRole, 'uncategorized')
-            self.cat_list.addItem(uncat_item)
-
-            for c in self.categories:
-                count = len([
-                    l for l in self.labels
-                    if l.get('category_id') == c['id']
-                ])
-                item = QListWidgetItem(f"{c['name']} ({count})")
-                item.setData(Qt.UserRole, c['id'])
+            for e in entries:
+                item = QListWidgetItem(e['name'])
+                item.setData(Qt.UserRole, e['key'])
+                item.setData(ROLE_COUNT, e['count'])
+                item.setData(ROLE_COLOR, e['color'])
+                item.setData(ROLE_NAME, e['name'])
                 self.cat_list.addItem(item)
-
-            # Восстановить выбранную категорию (если она ещё существует)
-            row = 0
-            for i in range(self.cat_list.count()):
-                if self.cat_list.item(i).data(Qt.UserRole) == self.selected_category:
-                    row = i
-                    break
-            else:
-                self.selected_category = 'all'
-            self.cat_list.setCurrentRow(row)
         finally:
             self.cat_list.setUpdatesEnabled(True)
 
-    def _on_category_clicked(self, item):
-        self.selected_category = item.data(Qt.UserRole)
+        self._sync_category_selection()
+        self._rebuild_chips()
+
+    def _sync_category_selection(self):
+        self.cat_list.blockSignals(True)
+        try:
+            self.cat_list.clearSelection()
+            row = -1
+            for i in range(self.cat_list.count()):
+                item = self.cat_list.item(i)
+                if item.data(Qt.UserRole) == self.selected_category:
+                    row = i
+                    break
+            if row >= 0:
+                self.cat_list.setCurrentRow(row)
+        finally:
+            self.cat_list.blockSignals(False)
+
+        for key, btn in self._chip_buttons.items():
+            btn.blockSignals(True)
+            checked = key == self.selected_category
+            if btn.isChecked() != checked:
+                btn.setChecked(checked)
+                btn.updateGeometry()
+            btn.blockSignals(False)
+
+    def _rebuild_chips(self):
+        while self.chips_layout.count():
+            child = self.chips_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        self._chip_buttons = {}
+        for e in self._cat_entries:
+            btn = QPushButton(f"{e['name']} ({e['count']})")
+            btn.setProperty('class', 'chip')
+            btn.setCheckable(True)
+            btn.setAutoExclusive(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            key = e['key']
+            btn.clicked.connect(
+                lambda checked=False, k=key: self._select_category(k))
+            self.chips_layout.addWidget(btn)
+            self._chip_buttons[key] = btn
+        self.chips_layout.addStretch(1)
+        self._sync_category_selection()
+
+    def _select_category(self, key):
+        if key == self.selected_category:
+            self._sync_category_selection()
+            return
+        self.selected_category = key
+        self._sync_category_selection()
+        self.right_scroll.verticalScrollBar().setValue(0)
         self._render_labels()
 
-    def _columns_for_width(self, width):
-        if width < 1000:
-            return 2
-        if width < 1300:
-            return 3
-        if width < 1700:
-            return 4
-        return 5
+    def _on_category_clicked(self, item):
+        if item is None:
+            return
+        self._select_category(item.data(Qt.UserRole))
 
     def _render_labels(self):
         self.grid_container.setUpdatesEnabled(False)
@@ -563,24 +978,53 @@ class MainWindow(QMainWindow):
                 filtered = [l for l in filtered
                             if self.search_text in (l.get('name') or '').lower()]
 
-            cols = self._columns_for_width(self.width())
+            cols, avail, compact, gap = self._layout_metrics()
             self._last_cols = cols
+            self._compact = compact
+            self._ensure_grid_layout(cols, gap)
+
+            cat_name = next(
+                (e['name'] for e in self._cat_entries
+                 if e['key'] == self.selected_category), '')
+            if self.search_text:
+                self.results_label.setText(
+                    f'Поиск: «{self.search_text}» · найдено {len(filtered)}')
+            else:
+                self.results_label.setText(
+                    f'{cat_name or "Маркировки"} · {len(filtered)}')
 
             if not filtered:
-                text = ('Ничего не найдено по запросу' if self.search_text
-                        else 'Маркировок нет. Создайте их на сайте и синхронизируйте.')
+                if self.search_text:
+                    text = 'Ничего не найдено по запросу'
+                elif self.selected_category != 'all':
+                    text = 'В этой категории пока нет маркировок.'
+                else:
+                    text = ('Маркировок нет. Создайте их на сайте '
+                            'и синхронизируйте.')
                 empty = QLabel(text)
                 empty.setProperty('class', 'empty')
                 empty.setAlignment(Qt.AlignCenter)
-                self.grid.addWidget(empty, 0, 0)
+                empty.setWordWrap(True)
+                if self._grid_kind == 'vbox':
+                    self.grid.addWidget(empty)
+                else:
+                    self.grid.addWidget(empty, 0, 0, 1, cols)
                 return
+
             scale = settings.get_ui_scale(self.config)
-            dark = self.config.get('theme', 'light') == 'dark'
+            dark = self._theme() == 'dark'
+            minimal = scale >= 1.5 - 1e-6
+            cell = (avail - gap * (cols - 1)) / cols if cols > 0 else avail
+            min_w = max(200, min(self._px(240), int(cell) - 2))
             for i, label in enumerate(filtered):
-                card = LabelCard(label, scale=scale, dark=dark)
+                card = LabelCard(label, scale=scale, dark=dark,
+                                 min_width=min_w, minimal=minimal)
                 card.print_requested.connect(self._print_label)
                 card.add_to_cart_requested.connect(self._add_to_cart)
-                self.grid.addWidget(card, i // cols, i % cols)
+                if self._grid_kind == 'vbox':
+                    self.grid.addWidget(card)
+                else:
+                    self.grid.addWidget(card, i // cols, i % cols)
         finally:
             self.grid_container.setUpdatesEnabled(True)
 
@@ -668,10 +1112,10 @@ class MainWindow(QMainWindow):
 
         if silent:
             if errors:
-                self.status_label.setText(f'⚠ Синхронизация с ошибками: {errors[0]}')
+                self.status_label.setText(f'Синхронизация с ошибками: {errors[0]}')
             else:
                 self.status_label.setText(
-                    f'✅ Синхронизация: {local_db.last_sync()}')
+                    f'Синхронизация: {local_db.last_sync()}')
             return
 
         if errors:
@@ -691,7 +1135,7 @@ class MainWindow(QMainWindow):
         self.offline = True
         self._update_remote_label()
         if silent:
-            self.status_label.setText(f'⚠ Синхронизация не удалась: {msg}')
+            self.status_label.setText(f'Синхронизация не удалась: {msg}')
         else:
             QMessageBox.warning(self, 'Ошибка синхронизации', msg)
 
@@ -719,7 +1163,7 @@ class MainWindow(QMainWindow):
         try:
             print_image_tspl(printer, tmp, size_key=size_key)
             local_db.log_print(label.get('id'), label['name'], printer)
-            self.status_label.setText(f"✅ Напечатано: {label['name']}")
+            self.status_label.setText(f"Напечатано: {label['name']}")
         except Exception as e:
             QMessageBox.warning(self, 'Ошибка печати', str(e))
         finally:
@@ -800,12 +1244,12 @@ class MainWindow(QMainWindow):
 
     def _on_print_batch_finished(self, count, printer):
         local_db.log_print(None, f'{count} labels', printer)
-        self.status_label.setText(f'✅ Напечатано {count} этикеток')
+        self.status_label.setText(f'Напечатано {count} этикеток')
         self._print_batch_worker = None
 
     def _on_print_batch_failed(self, msg):
         QMessageBox.warning(self, 'Ошибка печати', msg)
-        self.status_label.setText(f'❌ Ошибка печати: {msg}')
+        self.status_label.setText(f'Ошибка печати: {msg}')
         self._print_batch_worker = None
 
     def _on_print_batch_cancelled(self):
@@ -819,15 +1263,18 @@ class MainWindow(QMainWindow):
         self._search_timer.start()
 
     def _apply_search(self):
+        self.right_scroll.verticalScrollBar().setValue(0)
         self._render_labels()
 
     # ---------- Прочее ----------
 
     def _toggle_categories(self):
         visible = self.toggle_cats_btn.isChecked()
-        self.left_panel.setVisible(visible)
         self.config['categories_visible'] = visible
         settings.save_config(self.config)
+        self._apply_responsive()
+        self.right_scroll.verticalScrollBar().setValue(0)
+        self._refresh_cards_after_style()
 
     # ---------- Трей ----------
 
@@ -914,9 +1361,19 @@ class MainWindow(QMainWindow):
     # ---------- Тема / масштаб ----------
 
     def _apply_theme(self):
-        theme = self.config.get('theme', 'light')
+        theme = self._theme()
         scale = settings.get_ui_scale(self.config)
         self.setStyleSheet(build_qss(theme, scale))
+        if not hasattr(self, 'cat_list'):
+            return
+        self._update_icons()
+        self._cat_delegate.set_style(scale, self._colors())
+        self.cat_list.doItemsLayout()
+        self.cat_list.viewport().update()
+        for btn in self._chip_buttons.values():
+            self._repolish(btn)
+        self._update_remote_label()
+        self._update_cart_counter()
 
     def _toggle_theme(self):
         self.config['theme'] = (
@@ -927,7 +1384,13 @@ class MainWindow(QMainWindow):
         self._refresh_cards_after_style()
 
     def _refresh_cards_after_style(self):
-        if self.current_est and not self._is_current_blocked():
+        if not self.current_est:
+            self._clear_grid()
+            self.results_label.setText('')
+            return
+        if self._is_current_blocked():
+            self._show_blocked_placeholder()
+        else:
             self._render_labels()
 
     def _toggle_scale(self):
@@ -937,6 +1400,7 @@ class MainWindow(QMainWindow):
         self.config['ui_scale'] = new
         settings.save_config(self.config)
         self._apply_theme()
+        self._apply_responsive()
         self._refresh_cards_after_style()
         labels = {'normal': 'обычный', 'large': 'крупный', 'xlarge': 'очень крупный'}
         self.status_label.setText(f'Размер интерфейса: {labels[new]}')
@@ -992,7 +1456,7 @@ class MainWindow(QMainWindow):
         self._update_remote_label()
         server_label = result['label']
         self._insert_label_locally(server_label)
-        self.status_label.setText(f"✅ Создано: {server_label['name']}")
+        self.status_label.setText(f"Создано: {server_label['name']}")
 
     def _insert_label_locally(self, server_label):
         local_db.insert_label(self.current_est['id'], server_label)
@@ -1007,18 +1471,15 @@ class MainWindow(QMainWindow):
             return
         local_db.cart_add(self.current_est['id'], label)
         self._update_cart_counter()
-        self.status_label.setText(f"🛒 Добавлено: {label['name']}")
+        self.status_label.setText(f"Добавлено в корзину: {label['name']}")
 
     def _update_cart_counter(self):
-        if not self.current_est:
-            self.cart_btn.setText('🛒')
+        if not hasattr(self, 'cart_btn'):
             return
-
-        count = local_db.cart_count(self.current_est['id'])
-        if count > 0:
-            self.cart_btn.setText(f'🛒 {count}')
-        else:
-            self.cart_btn.setText('🛒')
+        count = (local_db.cart_count(self.current_est['id'])
+                 if self.current_est else 0)
+        self.cart_btn.setText(f'Корзина · {count}' if count > 0 else 'Корзина')
+        self.cart_btn.setToolTip(f'Корзина ({count})' if count > 0 else 'Корзина')
 
     def _sync_cart(self, on_finished=None):
         """Асинхронно синхронизирует корзину текущего заведения с сервером."""
@@ -1057,7 +1518,7 @@ class MainWindow(QMainWindow):
         if self.current_est and self.current_est['id'] == est_id:
             self._update_cart_counter()
             self.status_label.setText(
-                f'🛒 Корзина синхронизирована: {count} позиций')
+                f'Корзина синхронизирована: {count} позиций')
         if on_finished:
             on_finished(True, count)
 
@@ -1101,8 +1562,10 @@ class MainWindow(QMainWindow):
         if dlg.exec_() == SettingsDialog.Accepted:
             self.config = settings.load_config()
             self._apply_theme()
+            self._apply_responsive()
             self._refresh_cards_after_style()
             self._update_remote_label()
+            self._update_warn_banner()
             self._setup_auto_sync()
             size_key = settings.get_label_size_key()
             size_cfg = get_size(size_key)
@@ -1116,49 +1579,35 @@ class MainWindow(QMainWindow):
     def _show_more_menu(self):
         """Выпадающее меню с дополнительными действиями."""
         menu = QMenu(self)
+        c = self._colors()
         can_modify = self._can_modify()
+        sz = self._px(18)
 
-        act_sync = QAction('🔄  Синхронизация', self)
-        act_sync.triggered.connect(self._sync)
-        menu.addAction(act_sync)
+        def add(text, icon_name, slot, enabled=True):
+            act = QAction(icon(icon_name, c['text'], sz), text, self)
+            act.triggered.connect(slot)
+            act.setEnabled(enabled)
+            menu.addAction(act)
+            return act
 
-        act_create = QAction('➕  Создать маркировку', self)
-        act_create.triggered.connect(self._create_label)
-        act_create.setEnabled(can_modify)
-        menu.addAction(act_create)
-
-        act_cart = QAction('🛒  Корзина', self)
-        act_cart.triggered.connect(self._open_cart)
-        act_cart.setEnabled(can_modify)
-        menu.addAction(act_cart)
+        add('Синхронизация', 'refresh', lambda: self._sync())
+        add('Создать маркировку', 'plus', self._create_label, can_modify)
+        add('Корзина', 'shopping-cart', self._open_cart, can_modify)
 
         menu.addSeparator()
 
-        act_employees = QAction('👥  Сотрудники', self)
-        act_employees.triggered.connect(self._open_employees)
-        act_employees.setEnabled(can_modify)
-        menu.addAction(act_employees)
-
-        act_categories = QAction('🏷  Категории', self)
-        act_categories.triggered.connect(self._open_categories)
-        act_categories.setEnabled(can_modify)
-        menu.addAction(act_categories)
+        add('Сотрудники', 'users', self._open_employees, can_modify)
+        add('Категории', 'tag', self._open_categories, can_modify)
 
         menu.addSeparator()
 
-        act_template = QAction('🎨  Шаблон этикетки', self)
-        act_template.triggered.connect(self._open_template_editor)
-        menu.addAction(act_template)
-
-        act_updates = QAction('🆕  Проверить обновления', self)
-        act_updates.triggered.connect(lambda: self._check_updates(manual=True))
-        menu.addAction(act_updates)
+        add('Шаблон этикетки', 'layout', self._open_template_editor)
+        add('Проверить обновления', 'download',
+            lambda: self._check_updates(manual=True))
 
         menu.addSeparator()
 
-        act_settings = QAction('⚙  Настройки', self)
-        act_settings.triggered.connect(self._open_settings)
-        menu.addAction(act_settings)
+        add('Настройки', 'settings', self._open_settings)
 
         pos = self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft())
         menu.exec_(pos)
@@ -1179,7 +1628,7 @@ class MainWindow(QMainWindow):
                     self, 'Ошибка сохранения',
                     f'Не удалось сохранить шаблон: {e}')
                 return
-            self.status_label.setText('✅ Шаблон этикетки сохранён')
+            self.status_label.setText('Шаблон этикетки сохранён')
 
     # ---------- Проверка обновлений ----------
 
@@ -1229,6 +1678,12 @@ class MainWindow(QMainWindow):
             if manual or version != ignored:
                 dlg = UpdateDialog(self, info)
                 dlg.exec_()
+                if getattr(dlg, 'update_ready', False):
+                    log.info('Обновление скачано, перезапуск для установки')
+                    self.status_label.setText(
+                        'Перезапуск для установки обновления…')
+                    QTimer.singleShot(200, self._quit_app)
+                    return
                 if dlg.ignored and version:
                     self.config['ignored_update_version'] = version
                     try:
@@ -1335,7 +1790,7 @@ class MainWindow(QMainWindow):
         days = self.current_est.get('days_left')
         if days is not None and 0 <= days <= 7:
             self.warn_banner.setText(
-                f'⚠ Подписка на «{self.current_est["name"]}» закончится '
+                f'Подписка на «{self.current_est["name"]}» закончится '
                 f'через {days} дн. Продлите на сайте.'
             )
             self.warn_banner.setVisible(True)
@@ -1414,7 +1869,7 @@ class MainWindow(QMainWindow):
         printer = self.config.get('printer_name') or get_default_printer()
         if not printer:
             self._report_print_job(job_id, 'error', 'Принтер не выбран')
-            self.status_label.setText('❌ Удалённая печать: принтер не выбран')
+            self.status_label.setText('Удалённая печать: принтер не выбран')
             return
 
         tmp = None
@@ -1439,11 +1894,11 @@ class MainWindow(QMainWindow):
             self._mark_job_done(job_id)
             self._report_print_job(job_id, 'done')
             self.status_label.setText(
-                f"✅ Удалённая печать: {payload.get('name', '')}")
+                f"Удалённая печать: {payload.get('name', '')}")
 
         except Exception as e:
             self._report_print_job(job_id, 'error', str(e))
-            self.status_label.setText(f"❌ Ошибка удалённой печати: {e}")
+            self.status_label.setText(f"Ошибка удалённой печати: {e}")
         finally:
             if tmp:
                 try:

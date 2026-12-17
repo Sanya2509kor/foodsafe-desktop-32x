@@ -3,11 +3,13 @@ from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton,
 )
+from PyQt5.QtCore import Qt, QSize
 
 import settings
 import local_db
 from api_client import ApiClient
-from ui.styles import current_qss
+from ui.icons import icon, pixmap
+from ui.styles import current_qss, current_palette
 from ui.workers import SyncWorker
 
 
@@ -18,23 +20,38 @@ class LoginWindow(QDialog):
         self.user_data = None
         self.offline_mode = False
         self.config = settings.load_config()
+        self._colors = current_palette()
+        self._scale = settings.get_ui_scale(self.config)
         self._sync_worker = None
         self._sync_client = None
         local_db.init_db()
         self._build_ui()
 
+    def _px(self, value):
+        return int(round(value * self._scale))
+
     def _build_ui(self):
+        c = self._colors
+        px = self._px
         self.setWindowTitle('FoodSafe — Подключение')
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(px(520))
+        self.resize(px(560), px(560))
         self.setStyleSheet(current_qss())
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(30, 30, 30, 30)
+        layout.setSpacing(px(12))
+        layout.setContentsMargins(px(28), px(28), px(28), px(28))
 
+        header = QHBoxLayout()
+        header.setSpacing(px(10))
+        logo = QLabel()
+        logo.setPixmap(pixmap('logo', c['accent_text'], px(36)))
+        logo.setFixedSize(px(36), px(36))
+        header.addWidget(logo)
         title = QLabel('FoodSafe')
         title.setProperty('class', 'title')
-        layout.addWidget(title)
+        header.addWidget(title, 1)
+        layout.addLayout(header)
 
         subtitle = QLabel(
             'Введите API-ключ из личного кабинета на сайте. '
@@ -44,44 +61,58 @@ class LoginWindow(QDialog):
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        layout.addSpacing(8)
+        layout.addSpacing(px(8))
 
-        layout.addWidget(QLabel('Адрес сервера'))
+        url_label = QLabel('Адрес сервера')
+        url_label.setProperty('class', 'field-label')
+        layout.addWidget(url_label)
         self.url_input = QLineEdit(self.config['api_url'])
+        self.url_input.setMinimumHeight(px(42))
         layout.addWidget(self.url_input)
 
-        layout.addWidget(QLabel('API-ключ'))
+        key_label = QLabel('API-ключ')
+        key_label.setProperty('class', 'field-label')
+        layout.addWidget(key_label)
         self.key_input = QLineEdit(self.config['api_key'])
         self.key_input.setPlaceholderText('Вставьте ключ, скопированный на сайте')
+        self.key_input.setMinimumHeight(px(42))
         layout.addWidget(self.key_input)
 
         self.status = QLabel('')
         self.status.setWordWrap(True)
-        self.status.setStyleSheet('color: #0d6efd; font-size: 12px;')
+        self._set_status('')
         layout.addWidget(self.status)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(px(8))
 
         paste_btn = QPushButton('Вставить из буфера')
         paste_btn.setProperty('class', 'secondary')
+        paste_btn.setCursor(Qt.PointingHandCursor)
+        paste_btn.setMinimumHeight(px(44))
         paste_btn.clicked.connect(self._paste_from_clipboard)
         buttons.addWidget(paste_btn)
 
         # Кнопка "Продолжить оффлайн" — только если есть сохранённые данные
         has_local = bool(local_db.get_establishments())
         if has_local:
-            offline_btn = QPushButton('Продолжить оффлайн')
+            offline_btn = QPushButton('Продолжить офлайн')
             offline_btn.setProperty('class', 'secondary')
+            offline_btn.setCursor(Qt.PointingHandCursor)
+            offline_btn.setMinimumHeight(px(44))
             offline_btn.clicked.connect(self._continue_offline)
             buttons.addWidget(offline_btn)
 
         buttons.addStretch()
-
-        self.connect_btn = QPushButton('Подключиться и синхронизировать')
-        self.connect_btn.clicked.connect(self._connect)
-        buttons.addWidget(self.connect_btn)
-
         layout.addLayout(buttons)
+
+        self.connect_btn = QPushButton(' Подключиться и синхронизировать')
+        self.connect_btn.setIcon(icon('check', '#ffffff', px(18)))
+        self.connect_btn.setIconSize(QSize(px(18), px(18)))
+        self.connect_btn.setCursor(Qt.PointingHandCursor)
+        self.connect_btn.setMinimumHeight(px(46))
+        self.connect_btn.clicked.connect(self._connect)
+        layout.addWidget(self.connect_btn)
 
         # Если есть сохранённые данные, покажем последнюю синхронизацию
         if has_local:
@@ -102,11 +133,15 @@ class LoginWindow(QDialog):
         self.accept()
 
     def _set_status(self, text):
-        self.status.setStyleSheet('color: #0d6efd; font-size: 12px;')
+        c = self._colors
+        self.status.setStyleSheet(
+            f"color: {c['accent_text']}; font-size: {self._px(13)}px;")
         self.status.setText(text)
 
     def _set_error(self, text):
-        self.status.setStyleSheet('color: #dc3545; font-size: 12px;')
+        c = self._colors
+        self.status.setStyleSheet(
+            f"color: {c['danger_text']}; font-size: {self._px(13)}px;")
         self.status.setText(text)
 
     def _connect(self):

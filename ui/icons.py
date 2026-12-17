@@ -1,9 +1,13 @@
 # ui/icons.py
 from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor
 from PyQt5.QtCore import Qt, QByteArray
-from PyQt5.QtSvg import QSvgRenderer
 
 from paths import assets_dir
+
+try:
+    from PyQt5.QtSvg import QSvgRenderer
+except ImportError:  # pragma: no cover
+    QSvgRenderer = None
 
 
 def _icons_dir():
@@ -13,6 +17,7 @@ def _icons_dir():
 
 # Кэш иконок, чтобы не перерисовывать
 _CACHE = {}
+_DOT_CACHE = {}
 
 
 def icon(name: str, color: str = '#212529', size: int = 24) -> QIcon:
@@ -25,15 +30,12 @@ def icon(name: str, color: str = '#212529', size: int = 24) -> QIcon:
         return _CACHE[key]
 
     path = _icons_dir() / f'{name}.svg'
-    if not path.exists():
+    if not path.exists() or QSvgRenderer is None:
         icon_obj = QIcon()
         _CACHE[key] = icon_obj
         return icon_obj
 
-    with open(path, 'rb') as f:
-        svg_data = f.read()
-
-    svg_text = svg_data.decode('utf-8')
+    svg_text = path.read_text(encoding='utf-8')
     svg_text = svg_text.replace('currentColor', color)
     svg_bytes = QByteArray(svg_text.encode('utf-8'))
 
@@ -42,11 +44,12 @@ def icon(name: str, color: str = '#212529', size: int = 24) -> QIcon:
     pixmap.fill(Qt.transparent)
 
     painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
     renderer.render(painter)
     painter.end()
 
-    # Если SVG монохромный — перекрасим через маску
-    if color != '#212529':
+    # Приводим цвет к запрошенному (на случай жёстко заданных цветов в SVG)
+    if color.lower() != '#212529':
         tinted = QPixmap(pixmap.size())
         tinted.fill(Qt.transparent)
         painter = QPainter(tinted)
@@ -60,3 +63,29 @@ def icon(name: str, color: str = '#212529', size: int = 24) -> QIcon:
     icon_obj = QIcon(pixmap)
     _CACHE[key] = icon_obj
     return icon_obj
+
+
+def pixmap(name: str, color: str = '#212529', size: int = 24) -> QPixmap:
+    """Готовая QPixmap с иконкой (для QLabel)."""
+    return icon(name, color, size).pixmap(size, size)
+
+
+def dot_icon(color: str, size: int = 16) -> QIcon:
+    """Круглый цветной маркер (для категорий)."""
+    key = (color, size)
+    if key in _DOT_CACHE:
+        return _DOT_CACHE[key]
+
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    margin = max(1.0, size * 0.18)
+    painter.drawEllipse(margin, margin, size - 2 * margin, size - 2 * margin)
+    painter.end()
+
+    result = QIcon(pm)
+    _DOT_CACHE[key] = result
+    return result

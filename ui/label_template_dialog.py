@@ -2,7 +2,7 @@
 """Визуальный редактор шаблона этикетки."""
 import copy
 
-from PyQt5.QtCore import Qt, QRectF, pyqtSignal
+from PyQt5.QtCore import Qt, QRectF, QSize, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QColor
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
@@ -16,7 +16,9 @@ from label_templates import (
     clean_templates, element_title, sample_data, PLACEHOLDERS,
 )
 from label_renderer import render_label_pixmap, MM_TO_PX
-from ui.styles import current_qss
+import settings
+from ui.icons import icon, pixmap
+from ui.styles import current_qss, current_palette
 
 
 class LabelPreview(QWidget):
@@ -185,9 +187,11 @@ class LabelPreview(QWidget):
 class LabelTemplateDialog(QDialog):
     def __init__(self, parent, size_key, templates=None):
         super().__init__(parent)
+        self._colors = current_palette()
+        self._scale = settings.get_ui_scale(settings.load_config())
         self.setWindowTitle('Шаблон этикетки')
         self.setStyleSheet(current_qss())
-        self.resize(1120, 780)
+        self.resize(self._px(1160), self._px(800))
 
         self._work = copy.deepcopy(templates) if isinstance(templates, dict) else {}
         self._result_templates = clean_templates(copy.deepcopy(self._work))
@@ -209,29 +213,44 @@ class LabelTemplateDialog(QDialog):
 
     # ---------- UI ----------
 
+    def _px(self, value):
+        return int(round(value * self._scale))
+
     def _build_ui(self):
+        c = self._colors
+        px = self._px
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(px(20), px(20), px(20), px(20))
+        layout.setSpacing(px(12))
 
         header = QHBoxLayout()
-        title = QLabel('🎨 Шаблон этикетки')
+        header.setSpacing(px(8))
+        ic = QLabel()
+        ic.setPixmap(pixmap('layout', c['accent_text'], px(24)))
+        ic.setFixedSize(px(24), px(24))
+        header.addWidget(ic)
+        title = QLabel('Шаблон этикетки')
         title.setProperty('class', 'title')
         header.addWidget(title)
         header.addStretch()
 
-        header.addWidget(QLabel('Размер:'))
+        size_lbl = QLabel('Размер:')
+        size_lbl.setProperty('class', 'field-label')
+        header.addWidget(size_lbl)
         self.size_combo = QComboBox()
-        for key, cfg in LABEL_SIZES.items():
-            self.size_combo.addItem(cfg['name'], userData=key)
+        for key, cfg_size in LABEL_SIZES.items():
+            self.size_combo.addItem(cfg_size['name'], userData=key)
         idx = self.size_combo.findData(self._size_key)
         if idx >= 0:
             self.size_combo.setCurrentIndex(idx)
-        self.size_combo.setMinimumWidth(150)
+        self.size_combo.setMinimumWidth(px(160))
         header.addWidget(self.size_combo)
 
-        self.reset_btn = QPushButton('↺ По умолчанию')
+        self.reset_btn = QPushButton(' По умолчанию')
         self.reset_btn.setProperty('class', 'secondary')
+        self.reset_btn.setIcon(icon('refresh', c['text'], px(17)))
+        self.reset_btn.setIconSize(QSize(px(17), px(17)))
+        self.reset_btn.setCursor(Qt.PointingHandCursor)
         header.addWidget(self.reset_btn)
         layout.addLayout(header)
 
@@ -271,14 +290,25 @@ class LabelTemplateDialog(QDialog):
         right_layout.addWidget(self.list)
 
         list_btns = QHBoxLayout()
-        self.add_text_btn = QPushButton('➕ Текст')
+        list_btns.setSpacing(px(6))
+        btn_icon_sz = QSize(px(17), px(17))
+        self.add_text_btn = QPushButton(' Текст')
         self.add_text_btn.setProperty('class', 'secondary')
+        self.add_text_btn.setIcon(icon('plus', c['text'], px(17)))
+        self.add_text_btn.setIconSize(btn_icon_sz)
+        self.add_text_btn.setCursor(Qt.PointingHandCursor)
         list_btns.addWidget(self.add_text_btn)
-        self.add_line_btn = QPushButton('➕ Линия')
+        self.add_line_btn = QPushButton(' Линия')
         self.add_line_btn.setProperty('class', 'secondary')
+        self.add_line_btn.setIcon(icon('plus', c['text'], px(17)))
+        self.add_line_btn.setIconSize(btn_icon_sz)
+        self.add_line_btn.setCursor(Qt.PointingHandCursor)
         list_btns.addWidget(self.add_line_btn)
-        self.del_btn = QPushButton('🗑 Удалить')
+        self.del_btn = QPushButton(' Удалить')
         self.del_btn.setProperty('class', 'danger')
+        self.del_btn.setIcon(icon('trash', '#ffffff', px(17)))
+        self.del_btn.setIconSize(btn_icon_sz)
+        self.del_btn.setCursor(Qt.PointingHandCursor)
         list_btns.addWidget(self.del_btn)
         list_btns.addStretch()
         right_layout.addLayout(list_btns)
@@ -292,7 +322,10 @@ class LabelTemplateDialog(QDialog):
         self.props_scroll = QScrollArea()
         self.props_scroll.setWidgetResizable(True)
         self.props_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.props_container = QWidget()
+        self.props_container.setSizePolicy(QSizePolicy.Expanding,
+                                          QSizePolicy.Preferred)
         props_layout = QVBoxLayout(self.props_container)
         props_layout.setContentsMargins(0, 0, 4, 0)
         props_layout.setSpacing(8)
@@ -377,23 +410,37 @@ class LabelTemplateDialog(QDialog):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([620, 460])
+        splitter.setSizes([self._px(600), self._px(520)])
 
         # --- Кнопки внизу ---
         btns = QHBoxLayout()
+        btns.setSpacing(px(8))
         btns.addStretch()
         cancel_btn = QPushButton('Отмена')
         cancel_btn.setProperty('class', 'secondary')
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setMinimumHeight(px(44))
+        cancel_btn.setMinimumWidth(px(110))
         cancel_btn.clicked.connect(self.reject)
         btns.addWidget(cancel_btn)
-        save_btn = QPushButton('Сохранить')
+        save_btn = QPushButton(' Сохранить')
         save_btn.setProperty('class', 'success')
+        save_btn.setIcon(icon('check', '#ffffff', px(18)))
+        save_btn.setIconSize(QSize(px(18), px(18)))
+        save_btn.setCursor(Qt.PointingHandCursor)
+        save_btn.setMinimumHeight(px(44))
+        save_btn.setMinimumWidth(px(140))
         save_btn.clicked.connect(self._on_accept)
         btns.addWidget(save_btn)
         layout.addLayout(btns)
 
     def _add_row(self, key, label_text, widget):
+        if not label_text:
+            self.form.addRow(widget)
+            self._rows[key] = (None, widget)
+            return
         label = QLabel(label_text)
+        label.setProperty('class', 'field-label')
         self.form.addRow(label, widget)
         self._rows[key] = (label, widget)
 
@@ -498,7 +545,8 @@ class LabelTemplateDialog(QDialog):
         )
         for key in text_row_keys:
             label, widget = self._rows[key]
-            label.setVisible(not is_line)
+            if label is not None:
+                label.setVisible(not is_line)
             widget.setVisible(not is_line)
 
         self._updating = True

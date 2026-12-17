@@ -2,9 +2,11 @@
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout,
 )
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, QSize
 
-from ui.styles import current_qss
+import settings
+from ui.icons import icon, pixmap
+from ui.styles import current_qss, current_palette
 
 
 class BlockedDialog(QDialog):
@@ -18,21 +20,26 @@ class BlockedDialog(QDialog):
         self.est = establishment
         self.reason = reason
         self._on_retry = on_retry
+        c = current_palette()
+        scale = settings.get_ui_scale(settings.load_config())
+
+        def px(v):
+            return int(round(v * scale))
 
         self.setWindowTitle('Подписка истекла')
         self.setStyleSheet(current_qss())
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(px(520))
         self.setModal(True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 30, 30, 30)
-        layout.setSpacing(16)
+        layout.setContentsMargins(px(32), px(32), px(32), px(32))
+        layout.setSpacing(px(16))
 
         # --- Иконка-замок ---
-        icon = QLabel('🔒')
-        icon.setAlignment(Qt.AlignCenter)
-        icon.setProperty('class', 'blocked-icon')
-        layout.addWidget(icon)
+        lock_ic = QLabel()
+        lock_ic.setPixmap(pixmap('lock', c['danger_text'], px(56)))
+        lock_ic.setAlignment(Qt.AlignCenter)
+        layout.addWidget(lock_ic)
 
         # --- Заголовок ---
         title = QLabel('Доступ к заведению приостановлен')
@@ -71,16 +78,21 @@ class BlockedDialog(QDialog):
         btns = QHBoxLayout()
         btns.addStretch()
 
-        sync_btn = QPushButton('🔄 Проверить ещё раз')
+        sync_btn = QPushButton(' Проверить ещё раз')
         sync_btn.setProperty('class', 'secondary')
-        sync_btn.setMinimumHeight(44)
+        sync_btn.setIcon(icon('refresh', c['text'], px(18)))
+        sync_btn.setIconSize(QSize(px(18), px(18)))
+        sync_btn.setCursor(Qt.PointingHandCursor)
+        sync_btn.setMinimumHeight(px(44))
         sync_btn.clicked.connect(self._retry)
 
         btns.addWidget(sync_btn)
 
         close_btn = QPushButton('Закрыть')
         close_btn.setProperty('class', 'secondary')
-        close_btn.setMinimumHeight(44)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setMinimumHeight(px(44))
+        close_btn.setMinimumWidth(px(110))
         close_btn.clicked.connect(self.reject)
         btns.addWidget(close_btn)
 

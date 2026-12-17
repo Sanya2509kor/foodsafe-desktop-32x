@@ -7,7 +7,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from api_client import ApiError
 from sync import sync_all, sync_cart_for_establishment, SyncCancelled
 from printer import print_batch_tspl
-from updater import check_for_update
+from updater import check_for_update, prepare_update, UpdateCancelled
 
 
 class UpdateCheckWorker(QThread):
@@ -20,6 +20,38 @@ class UpdateCheckWorker(QThread):
     def run(self):
         try:
             self.checked.emit(check_for_update())
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class UpdateInstallWorker(QThread):
+    """Скачивает и распаковывает обновление в фоне."""
+    progress = pyqtSignal(int, int)   # скачано байт, всего байт
+    status = pyqtSignal(str)
+    ready = pyqtSignal(str, str)      # временная папка, папка со сборкой
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, info, parent=None):
+        super().__init__(parent)
+        self.info = info
+        self._cancel_requested = False
+
+    def cancel(self):
+        self._cancel_requested = True
+
+    def run(self):
+        try:
+            work_dir, source_dir = prepare_update(
+                self.info,
+                progress_cb=lambda done, total: self.progress.emit(
+                    int(done), int(total)),
+                status_cb=self.status.emit,
+                should_cancel=lambda: self._cancel_requested,
+            )
+            self.ready.emit(str(work_dir), str(source_dir))
+        except UpdateCancelled:
+            self.cancelled.emit()
         except Exception as e:
             self.failed.emit(str(e))
 
